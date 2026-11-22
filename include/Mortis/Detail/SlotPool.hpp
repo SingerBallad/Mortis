@@ -5,14 +5,30 @@
 
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <functional>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <thread>
 #include <utility>
 #include <version>
 
+#ifdef MORTIS_COMPILER_MSVC
+#include <intrin.h> // _InterlockedExchangeAdd (MSVC / clang-cl)
+#endif
+
 namespace Mortis::Detail {
+
+/// @brief Acquire-increment an in-flight-call counter, expanded INLINE.
+MORTIS_FORCEINLINE void BumpInFlightAcquire(std::atomic<int>& counter) noexcept {
+    static_assert(std::atomic<int>::is_always_lock_free, "in-flight counter must be lock-free");
+#ifdef MORTIS_COMPILER_MSVC
+    (void)_InterlockedExchangeAdd(reinterpret_cast<volatile long*>(&counter), 1);
+#else
+    __atomic_fetch_add(reinterpret_cast<int*>(&counter), 1, __ATOMIC_ACQUIRE);
+#endif
+}
 
 /// @brief Fixed-size pool of static trampolines per function signature.
 template <typename Sig, int MaxSlots = kDefaultMaxHookSlots>
@@ -28,10 +44,12 @@ public:
     using Detour = std::function<R(OriginalFunction<R(Args...)>&, Args...)>;
 #endif
 
-    /// @return The global singleton instance.
+    /// @return The global singleton instance (immortal so unremoved hooks remain
+    ///         callable across process exit while background threads wind down).
     static auto Instance() -> SlotPool& {
-        static SlotPool instance;
-        return instance;
+        alignas(SlotPool) static std::byte storage[sizeof(SlotPool)];
+        static auto* const                 instance = new (storage) SlotPool();
+        return *instance;
     }
 
     /// @brief Allocate a slot and bind a detour callable.
@@ -90,7 +108,7 @@ private:
 
     template <int I>
     static auto Trampoline(Args... args) -> R {
-        active_[I].fetch_add(1, std::memory_order_acquire);
+        BumpInFlightAcquire(active_[I]); // MUST stay inline — see BumpInFlightAcquire
         struct ActiveGuard {
             int idx;
             ~ActiveGuard() { active_[idx].fetch_sub(1, std::memory_order_release); }

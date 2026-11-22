@@ -8,17 +8,34 @@
 
 #include <cstdint>
 #include <span>
-#include <vector>
+#include <utility>
 
 namespace Mortis::HookEngine {
 
 /// @brief Suspends all threads for safe code patching; resumes on destruction.
 class ThreadFreezer {
 public:
-    ThreadFreezer(const ThreadFreezer&)                              = delete;
-    auto operator=(const ThreadFreezer&) -> ThreadFreezer&           = delete;
-    ThreadFreezer(ThreadFreezer&& other) noexcept                    = default;
-    auto operator=(ThreadFreezer&& other) noexcept -> ThreadFreezer& = default;
+    ThreadFreezer(const ThreadFreezer&)                    = delete;
+    auto operator=(const ThreadFreezer&) -> ThreadFreezer& = delete;
+
+#ifdef MORTIS_OS_LINUX
+    ThreadFreezer(ThreadFreezer&& other) noexcept
+    : active_(std::exchange(other.active_, false)),
+      freezeSig_(std::exchange(other.freezeSig_, 0)) {}
+    auto operator=(ThreadFreezer&& other) noexcept -> ThreadFreezer& {
+        if (this != &other) {
+            active_    = std::exchange(other.active_, false);
+            freezeSig_ = std::exchange(other.freezeSig_, 0);
+        }
+        return *this;
+    }
+#else
+    ThreadFreezer(ThreadFreezer&& other) noexcept : active_(std::exchange(other.active_, false)) {}
+    auto operator=(ThreadFreezer&& other) noexcept -> ThreadFreezer& {
+        if (this != &other) active_ = std::exchange(other.active_, false);
+        return *this;
+    }
+#endif
     ~ThreadFreezer();
 
     /// @brief Create a ThreadFreezer (suspends all other threads).
@@ -44,9 +61,9 @@ public:
 private:
     ThreadFreezer() = default;
 
-    /// Platform-specific thread handle alias.
-    using HandleType = PlatformDetail::NativeThreadHandle;
-    std::vector<HandleType> handles_;
+    /// Whether this object owns the active freeze (true for the live freezer,
+    /// false for moved-from husks) — gates the destructor's resume.
+    bool active_ = false;
 
 #ifdef MORTIS_OS_LINUX
     /// Signal number used for signal-based thread freezing (Linux only).

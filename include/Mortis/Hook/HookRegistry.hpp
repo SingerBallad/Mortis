@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <new>
 #include <ranges>
 #include <unordered_map>
 #include <vector>
@@ -53,8 +55,9 @@ struct HookEntry {
 class HookRegistry {
 public:
     static auto Instance() -> HookRegistry& {
-        static HookRegistry instance;
-        return instance;
+        alignas(HookRegistry) static std::byte storage[sizeof(HookRegistry)];
+        static auto* const                     instance = new (storage) HookRegistry();
+        return *instance;
     }
 
     /// @brief Register a new hook entry.

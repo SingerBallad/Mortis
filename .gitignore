@@ -139,3 +139,5 @@ CTestTestfile.cmake
 _deps
 CMakeUserPresets.json
 
+.clice
+build

@@ -17,6 +17,12 @@
 #define MORTIS_NOINLINE __attribute__((noinline))
 #endif
 
+#ifdef MORTIS_COMPILER_MSVC
+#define MORTIS_FORCEINLINE __forceinline
+#else
+#define MORTIS_FORCEINLINE inline __attribute__((always_inline))
+#endif
+
 namespace Mortis {
 
 #ifdef MORTIS_OS_WINDOWS

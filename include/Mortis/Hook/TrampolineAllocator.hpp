@@ -3,8 +3,10 @@
 #include <Mortis/Hook/InstructionRelocator.hpp>
 #include <Mortis/Result.hpp>
 
+#include <cstddef>
 #include <deque>
 #include <mutex>
+#include <new>
 #include <span>
 #include <vector>
 
@@ -25,8 +27,9 @@ struct TrampolineRegion {
 class TrampolineAllocator {
 public:
     static auto Instance() -> TrampolineAllocator& {
-        static TrampolineAllocator instance;
-        return instance;
+        alignas(TrampolineAllocator) static std::byte storage[sizeof(TrampolineAllocator)];
+        static auto* const                            instance = new (storage) TrampolineAllocator();
+        return *instance;
     }
 
     ~TrampolineAllocator();

@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <mutex>
@@ -19,6 +20,14 @@
 
 #ifdef MORTIS_OS_WINDOWS
 #include <Windows.h>
+#else
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 using namespace Mortis;
@@ -988,6 +997,121 @@ TEST(HookChain, DefaultPriorityBackwardCompat) {
     ASSERT_TRUE(h1) << h1.error();
     EXPECT_EQ(IndirectCall(Add, 1, 2), 103);
 }
+
+TEST(HookRobustness, InstallRemoveUnderHeapStdioAndSignalContention) {
+    std::atomic<bool>        stop{false};
+    std::atomic<int>         badResult{0};
+    std::atomic<int>         badErrno{0};
+    std::vector<std::thread> workers;
+
+    // 1. Heap + hooked-call + errno-preservation workers.
+    for (int i = 0; i < 4; ++i) {
+        workers.emplace_back([&, i] {
+            std::size_t iter = 0;
+            while (!stop.load(std::memory_order_relaxed)) {
+                const std::size_t sz = 32 + ((iter++ + static_cast<std::size_t>(i) * 17) % 4096);
+                void*             p1 = std::malloc(sz);
+                void*             p2 = std::malloc(sz / 2 + 16);
+                if (p1) std::memset(p1, 0x5A, sz);
+#ifndef MORTIS_OS_WINDOWS
+                errno = EAGAIN + (i % 3) + 1; // distinct non-EAGAIN sentinel (e.g. ENOMEM / EACCES / EFAULT)
+                const int expectedErrno = errno;
+#endif
+                const int r = IndirectCall(Multiply, 3, 4);
+                if (r != 12 && r != 13) {
+                    badResult.fetch_add(1, std::memory_order_relaxed);
+                }
+#ifndef MORTIS_OS_WINDOWS
+                if (errno != expectedErrno) {
+                    badErrno.fetch_add(1, std::memory_order_relaxed);
+                }
+#endif
+                std::free(p2);
+                std::free(p1);
+            }
+        });
+    }
+
+#ifndef MORTIS_OS_WINDOWS
+    // 2. glibc stdio (_IO_list_all + internal malloc) contention workers.
+    for (int i = 0; i < 2; ++i) {
+        workers.emplace_back([&] {
+            char line[128];
+            while (!stop.load(std::memory_order_relaxed)) {
+                if (std::FILE* f = std::fopen("/proc/self/stat", "re")) {
+                    (void)std::fgets(line, sizeof(line), f);
+                    std::fclose(f);
+                }
+            }
+        });
+    }
+
+    // 3. Rapid RT-signal mask toggling workers (exercises blocked-pending laggard
+    //    drop AND verifies delayed delivery does not hit SIG_DFL and kill us).
+    for (int i = 0; i < 2; ++i) {
+        workers.emplace_back([&] {
+            sigset_t rtSet;
+            sigemptyset(&rtSet);
+            for (int s = SIGRTMIN; s <= SIGRTMAX; ++s) {
+                sigaddset(&rtSet, s);
+            }
+            while (!stop.load(std::memory_order_relaxed)) {
+                pthread_sigmask(SIG_BLOCK, &rtSet, nullptr);
+                std::this_thread::yield();
+                pthread_sigmask(SIG_UNBLOCK, &rtSet, nullptr);
+            }
+        });
+    }
+#endif
+
+    for (int cycle = 0; cycle < 300; ++cycle) {
+        auto hook =
+            InlineHook::Create(&Multiply, [](auto& original, int a, int b) -> int { return original(a, b) + 1; });
+        ASSERT_TRUE(hook) << "cycle " << cycle << ": " << hook.error();
+        hook = Result<InlineHookHandle<int(int, int)>>::Err(ErrorCode::Unknown, "");
+    }
+
+    stop.store(true, std::memory_order_relaxed);
+    for (auto& w : workers) w.join();
+
+    EXPECT_EQ(badResult.load(), 0);
+    EXPECT_EQ(badErrno.load(), 0);
+}
+
+#ifndef MORTIS_OS_WINDOWS
+TEST(HookRobustness, LiveHookSurvivesProcessExit) {
+    const pid_t pid = ::fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+        // Intentionally leak the handle so the hook stays patched across std::exit(0).
+        auto* leaked =
+            new auto(InlineHook::Create(&Add, [](auto& original, int a, int b) -> int { return original(a, b) + 10; }));
+        if (!*leaked) _exit(2);
+
+        std::atomic<bool> started{false};
+        std::thread([&started] {
+            started.store(true, std::memory_order_release);
+            for (;;) {
+                if (IndirectCall(Add, 2, 3) != 15) _exit(3);
+            }
+        }).detach();
+
+        while (!started.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        // Run full C++ static / atexit teardown while the detached thread keeps
+        // calling through the live trampoline and SlotPool detour.
+        std::exit(0);
+    }
+
+    int status = 0;
+    ASSERT_EQ(::waitpid(pid, &status, 0), pid);
+    EXPECT_TRUE(WIFEXITED(status)) << "terminated by signal " << (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+    if (WIFEXITED(status)) {
+        EXPECT_EQ(WEXITSTATUS(status), 0);
+    }
+}
+#endif
 
 //  Target function definitions (optimizations disabled for hookable size)
 

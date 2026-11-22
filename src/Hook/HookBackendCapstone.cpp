@@ -18,15 +18,21 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <span>
 #include <thread>
 
 namespace Mortis::HookBackendImpl {
 
-/// @brief Global mutex serializing hook install/remove operations.
-static std::mutex g_hookMutex;
+/// @brief Global mutex serializing hook install/remove operations (immortal).
+static auto HookMutex() -> std::mutex& {
+    alignas(std::mutex) static std::byte storage[sizeof(std::mutex)];
+    static auto* const                   mtx = new (storage) std::mutex();
+    return *mtx;
+}
 
 //  Chain helpers
 
@@ -189,7 +195,7 @@ auto Install(
     std::atomic<int>* activeCounter,
     std::size_t       dispatchSpan
 ) -> Result<void> {
-    std::lock_guard lock(g_hookMutex);
+    std::lock_guard lock(HookMutex());
     using namespace HookEngine;
 
     auto originalTarget = target;
@@ -376,7 +382,7 @@ auto Install(
 
 //  Remove
 auto Remove(void*& target, const void* detour) -> Result<void> {
-    std::lock_guard lock(g_hookMutex);
+    std::lock_guard lock(HookMutex());
     using namespace HookEngine;
 
     // target is the trampoline callable; look up the hook.

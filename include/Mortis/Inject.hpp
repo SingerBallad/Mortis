@@ -58,8 +58,25 @@ struct ProcessCreateOptions {
     LPVOID                environment       = nullptr;
     std::filesystem::path currentDirectory;
     STARTUPINFOW          startupInfo{};
+    HANDLE                parentProcess = nullptr;
 
     ProcessCreateOptions() noexcept;
+};
+
+/// @brief Options for extended process creation (STARTUPINFOEXW / EXTENDED_STARTUPINFO_PRESENT).
+struct ProcessCreateExOptions {
+    std::filesystem::path application;
+    std::wstring          commandLine;
+    LPSECURITY_ATTRIBUTES processAttributes = nullptr;
+    LPSECURITY_ATTRIBUTES threadAttributes  = nullptr;
+    bool                  inheritHandles    = false;
+    DWORD                 creationFlags     = 0;
+    LPVOID                environment       = nullptr;
+    std::filesystem::path currentDirectory;
+    STARTUPINFOEXW        startupInfo{};
+    HANDLE                parentProcess = nullptr;
+
+    ProcessCreateExOptions() noexcept;
 };
 
 /// @brief Options for LoadLibraryW remote-thread injection.
@@ -94,6 +111,10 @@ struct ImportTableInjector {
 
     [[nodiscard]] static auto
     CreateProcessWithDlls(const ProcessCreateOptions& options, std::span<const std::filesystem::path> dlls)
+        -> Result<ProcessInfo>;
+
+    [[nodiscard]] static auto
+    CreateProcessWithDlls(const ProcessCreateExOptions& options, std::span<const std::filesystem::path> dlls)
         -> Result<ProcessInfo>;
 
     [[nodiscard]] static auto

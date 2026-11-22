@@ -93,7 +93,7 @@ void FreePages(void* base, [[maybe_unused]] std::size_t size) {
 // Public API
 TrampolineAllocator::~TrampolineAllocator() {
     for (auto& region : regions_) {
-        if (region.base) FreePages(region.base, region.size);
+        if (region.base && region.used == 0) FreePages(region.base, region.size);
     }
 }
 
@@ -180,6 +180,8 @@ auto TrampolineAllocator::allocateNewRegion(std::uint64_t nearAddr) -> Result<Tr
     region.size     = kRegionSize;
     region.used     = 0;
     region.capacity = kRegionSize / kSlotSize;
+
+    region.freeList.reserve(region.capacity);
 
     // Fill with INT3 / UDF for safety.
     std::memset(base, 0xCC, kRegionSize);

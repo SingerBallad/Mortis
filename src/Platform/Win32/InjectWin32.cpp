@@ -800,7 +800,7 @@ struct RemoteModuleEntry {
     auto allocationAddr = reinterpret_cast<std::uintptr_t>(moduleBase)
                         + static_cast<std::uintptr_t>(nt.OptionalHeader.BaseOfCode) + nt.OptionalHeader.SizeOfCode
                         + nt.OptionalHeader.SizeOfInitializedData + nt.OptionalHeader.SizeOfUninitializedData;
-    auto moduleAddr = reinterpret_cast<std::uintptr_t>(moduleBase);
+    auto moduleAddr     = reinterpret_cast<std::uintptr_t>(moduleBase);
     if (allocationAddr < moduleAddr) allocationAddr = moduleAddr;
     auto* allocationBase = reinterpret_cast<std::uint8_t*>(allocationAddr);
 
@@ -1019,6 +1019,8 @@ void ProcessInfo::close() noexcept {
 
 ProcessCreateOptions::ProcessCreateOptions() noexcept { startupInfo.cb = sizeof(startupInfo); }
 
+ProcessCreateExOptions::ProcessCreateExOptions() noexcept { startupInfo.StartupInfo.cb = sizeof(startupInfo); }
+
 auto RemoteThreadInjector::Inject(
     HANDLE                       process,
     const std::filesystem::path& dllPath,
@@ -1091,78 +1093,45 @@ auto RemoteThreadInjector::Inject(
     return Inject(process.get(), dllPath, options);
 }
 
-auto ImportTableInjector::CreateProcessWithDlls(
-    const ProcessCreateOptions&                  options,
-    const std::span<const std::filesystem::path> dlls
-) -> Result<ProcessInfo> {
-    auto converted = ConvertDllPathsForImportTable(dlls);
-    if (!converted) return Result<ProcessInfo>::Err(converted.code(), converted.error());
+namespace {
 
-    std::wstring application;
-    LPCWSTR      applicationPtr = nullptr;
-    if (!options.application.empty()) {
-        application    = options.application.wstring();
-        applicationPtr = application.c_str();
-    }
+struct ScopedProcThreadAttributeList {
+    LPPROC_THREAD_ATTRIBUTE_LIST list        = nullptr;
+    bool                         initialized = false;
 
-    std::wstring commandLine    = options.commandLine;
-    LPWSTR       commandLinePtr = commandLine.empty() ? nullptr : commandLine.data();
-    if (applicationPtr == nullptr && commandLinePtr == nullptr)
-        return Result<ProcessInfo>::Err(ErrorCode::InvalidArgument, "Application or command line is required");
+    ScopedProcThreadAttributeList() noexcept                                               = default;
+    ScopedProcThreadAttributeList(const ScopedProcThreadAttributeList&)                    = delete;
+    auto operator=(const ScopedProcThreadAttributeList&) -> ScopedProcThreadAttributeList& = delete;
 
-    std::wstring currentDirectory;
-    LPCWSTR      currentDirectoryPtr = nullptr;
-    if (!options.currentDirectory.empty()) {
-        currentDirectory    = options.currentDirectory.wstring();
-        currentDirectoryPtr = currentDirectory.c_str();
-    }
-
-    STARTUPINFOW startupInfo = options.startupInfo;
-    if (startupInfo.cb == 0) startupInfo.cb = sizeof(startupInfo);
-
-    PROCESS_INFORMATION nativeInfo{};
-    const DWORD         creationFlags = options.creationFlags | CREATE_SUSPENDED;
-    if (!CreateProcessW(
-            applicationPtr,
-            commandLinePtr,
-            options.processAttributes,
-            options.threadAttributes,
-            options.inheritHandles ? TRUE : FALSE,
-            creationFlags,
-            options.environment,
-            currentDirectoryPtr,
-            &startupInfo,
-            &nativeInfo
-        )) {
-        return ErrWin32<ProcessInfo>(ErrorCode::ProcessCreateFailed, "CreateProcessW");
-    }
-
-    ProcessInfo process(nativeInfo);
-
-    auto update = UpdateSuspendedProcessWithDlls(process.processHandle(), dlls);
-    if (!update) {
-        (void)process.terminate(~0u);
-        return Result<ProcessInfo>::Err(update.code(), update.error());
-    }
-
-    if ((options.creationFlags & CREATE_SUSPENDED) == 0) {
-        auto resume = process.resume();
-        if (!resume) {
-            (void)process.terminate(~0u);
-            return Result<ProcessInfo>::Err(resume.code(), resume.error());
+    ~ScopedProcThreadAttributeList() {
+        if (list != nullptr) {
+            if (initialized) DeleteProcThreadAttributeList(list);
+            HeapFree(GetProcessHeap(), 0, list);
         }
     }
+};
 
-    return Result<ProcessInfo>::Ok(std::move(process));
-}
+struct ScopedParentDuplicateHandle {
+    HANDLE parent = nullptr;
+    HANDLE handle = nullptr;
 
-auto ImportTableInjector::UpdateSuspendedProcessWithDlls(
-    HANDLE                                       process,
-    const std::span<const std::filesystem::path> dlls
-) -> Result<void> {
-    auto converted = ConvertDllPathsForImportTable(dlls);
-    if (!converted) return Result<void>::Err(converted.code(), converted.error());
+    ScopedParentDuplicateHandle() noexcept                                             = default;
+    ScopedParentDuplicateHandle(const ScopedParentDuplicateHandle&)                    = delete;
+    auto operator=(const ScopedParentDuplicateHandle&) -> ScopedParentDuplicateHandle& = delete;
 
+    ~ScopedParentDuplicateHandle() { reset(); }
+
+    void reset() noexcept {
+        if (parent != nullptr && handle != nullptr) {
+            (void)DuplicateHandle(parent, handle, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
+        }
+        parent = nullptr;
+        handle = nullptr;
+    }
+};
+
+[[nodiscard]] auto UpdateSuspendedProcessWithConvertedDlls(HANDLE process, const std::span<const std::string> converted)
+    -> Result<void> {
     auto mainModule = FindMainModuleInProcess(process);
     if (!mainModule) return Result<void>::Err(mainModule.code(), mainModule.error());
 
@@ -1176,8 +1145,7 @@ auto ImportTableInjector::UpdateSuspendedProcessWithDlls(
     ExeRestore restore{};
     if (auto record = RecordExeRestore(process, mainModule.value(), restore); !record) return record;
 
-    if (auto update = UpdateImports64(process, mainModule.value(), std::span<const std::string>(converted.value()));
-        !update) {
+    if (auto update = UpdateImports64(process, mainModule.value(), converted); !update) {
         return update;
     }
 
@@ -1200,6 +1168,243 @@ auto ImportTableInjector::UpdateSuspendedProcessWithDlls(
     auto payload = CopyPayloadToProcess(process, kExeRestoreGuid, &restore, sizeof(restore));
     if (!payload) return Result<void>::Err(payload.code(), payload.error());
     return Result<void>::Ok();
+}
+
+[[nodiscard]] auto CreateProcessWithDllsImpl(
+    const std::filesystem::path&                 applicationPath,
+    const std::wstring&                          commandLineOption,
+    LPSECURITY_ATTRIBUTES                        processAttributes,
+    LPSECURITY_ATTRIBUTES                        threadAttributes,
+    const bool                                   inheritHandles,
+    const DWORD                                  userCreationFlags,
+    LPVOID                                       environment,
+    const std::filesystem::path&                 currentDirectoryPath,
+    const STARTUPINFOW&                          baseStartupInfo,
+    LPPROC_THREAD_ATTRIBUTE_LIST                 customAttributeList,
+    HANDLE                                       parentProcess,
+    const bool                                   forceExtended,
+    const std::span<const std::filesystem::path> dlls
+) -> Result<ProcessInfo> {
+    if (parentProcess == INVALID_HANDLE_VALUE)
+        return Result<ProcessInfo>::Err(ErrorCode::InvalidArgument, "Parent process handle is invalid");
+    if (parentProcess != nullptr && customAttributeList != nullptr)
+        return Result<ProcessInfo>::Err(
+            ErrorCode::InvalidArgument,
+            "Cannot specify both parentProcess and a custom attribute list"
+        );
+
+    auto converted = ConvertDllPathsForImportTable(dlls);
+    if (!converted) return Result<ProcessInfo>::Err(converted.code(), converted.error());
+
+    std::wstring application;
+    LPCWSTR      applicationPtr = nullptr;
+    if (!applicationPath.empty()) {
+        application    = applicationPath.wstring();
+        applicationPtr = application.c_str();
+    }
+
+    std::wstring commandLine    = commandLineOption;
+    LPWSTR       commandLinePtr = commandLine.empty() ? nullptr : commandLine.data();
+    if (applicationPtr == nullptr && commandLinePtr == nullptr)
+        return Result<ProcessInfo>::Err(ErrorCode::InvalidArgument, "Application or command line is required");
+
+    std::wstring currentDirectory;
+    LPCWSTR      currentDirectoryPtr = nullptr;
+    if (!currentDirectoryPath.empty()) {
+        currentDirectory    = currentDirectoryPath.wstring();
+        currentDirectoryPtr = currentDirectory.c_str();
+    }
+
+    STARTUPINFOEXW siEx{};
+    siEx.StartupInfo     = baseStartupInfo;
+    siEx.lpAttributeList = customAttributeList;
+
+    ScopedProcThreadAttributeList              ownedAttrList;
+    HANDLE                                     parentValue = parentProcess;
+    std::array<ScopedParentDuplicateHandle, 3> dupStdHandles{};
+
+    if (parentProcess != nullptr) {
+        SIZE_T attrSize = 0;
+        if (InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize)
+            || GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+            return ErrWin32<ProcessInfo>(ErrorCode::ProcessCreateFailed, "InitializeProcThreadAttributeList");
+        }
+
+        ownedAttrList.list = static_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(HeapAlloc(GetProcessHeap(), 0, attrSize));
+        if (ownedAttrList.list == nullptr) {
+            return Result<ProcessInfo>::Err(
+                ErrorCode::ProcessCreateFailed,
+                "HeapAlloc failed for process attribute list"
+            );
+        }
+
+        if (!InitializeProcThreadAttributeList(ownedAttrList.list, 1, 0, &attrSize)) {
+            return ErrWin32<ProcessInfo>(ErrorCode::ProcessCreateFailed, "InitializeProcThreadAttributeList");
+        }
+        ownedAttrList.initialized = true;
+
+        if (!UpdateProcThreadAttribute(
+                ownedAttrList.list,
+                0,
+                PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
+                &parentValue,
+                sizeof(HANDLE),
+                nullptr,
+                nullptr
+            )) {
+            return ErrWin32<ProcessInfo>(
+                ErrorCode::ProcessCreateFailed,
+                "UpdateProcThreadAttribute (PROC_THREAD_ATTRIBUTE_PARENT_PROCESS)"
+            );
+        }
+
+        siEx.lpAttributeList = ownedAttrList.list;
+
+        if ((siEx.StartupInfo.dwFlags & STARTF_USESTDHANDLES) != 0 && parentProcess != GetCurrentProcess()) {
+            const DWORD parentPid = GetProcessId(parentProcess);
+            if (parentPid == 0 || parentPid != GetCurrentProcessId()) {
+                const auto dupIntoParent = [&](HANDLE& targetSlot, ScopedParentDuplicateHandle& guard) -> bool {
+                    if (targetSlot == nullptr || targetSlot == INVALID_HANDLE_VALUE) return true;
+                    HANDLE duplicated = nullptr;
+                    if (!DuplicateHandle(
+                            GetCurrentProcess(),
+                            targetSlot,
+                            parentProcess,
+                            &duplicated,
+                            0,
+                            TRUE,
+                            DUPLICATE_SAME_ACCESS
+                        )) {
+                        return false;
+                    }
+                    guard.parent = parentProcess;
+                    guard.handle = duplicated;
+                    targetSlot   = duplicated;
+                    return true;
+                };
+
+                if (!dupIntoParent(siEx.StartupInfo.hStdInput, dupStdHandles[0])
+                    || !dupIntoParent(siEx.StartupInfo.hStdOutput, dupStdHandles[1])
+                    || !dupIntoParent(siEx.StartupInfo.hStdError, dupStdHandles[2])) {
+                    return ErrWin32<ProcessInfo>(
+                        ErrorCode::ProcessCreateFailed,
+                        "DuplicateHandle (std handle into parent process)"
+                    );
+                }
+            }
+        }
+    }
+
+    const bool useExtended =
+        forceExtended || siEx.lpAttributeList != nullptr || (userCreationFlags & EXTENDED_STARTUPINFO_PRESENT) != 0;
+
+    DWORD          creationFlags  = userCreationFlags | CREATE_SUSPENDED;
+    LPSTARTUPINFOW startupInfoPtr = nullptr;
+    if (useExtended) {
+        siEx.StartupInfo.cb  = sizeof(STARTUPINFOEXW);
+        creationFlags       |= EXTENDED_STARTUPINFO_PRESENT;
+        startupInfoPtr       = reinterpret_cast<LPSTARTUPINFOW>(&siEx);
+    } else {
+        if (siEx.StartupInfo.cb == 0) siEx.StartupInfo.cb = sizeof(STARTUPINFOW);
+        startupInfoPtr = &siEx.StartupInfo;
+    }
+
+    PROCESS_INFORMATION nativeInfo{};
+    const BOOL          created = CreateProcessW(
+        applicationPtr,
+        commandLinePtr,
+        processAttributes,
+        threadAttributes,
+        inheritHandles ? TRUE : FALSE,
+        creationFlags,
+        environment,
+        currentDirectoryPtr,
+        startupInfoPtr,
+        &nativeInfo
+    );
+    const DWORD createError = created ? ERROR_SUCCESS : GetLastError();
+
+    for (auto& dup : dupStdHandles) {
+        dup.reset();
+    }
+
+    if (!created) {
+        SetLastError(createError);
+        return ErrWin32<ProcessInfo>(ErrorCode::ProcessCreateFailed, "CreateProcessW");
+    }
+
+    ProcessInfo process(nativeInfo);
+
+    if (auto update = UpdateSuspendedProcessWithConvertedDlls(
+            process.processHandle(),
+            std::span<const std::string>(converted.value())
+        );
+        !update) {
+        (void)process.terminate(~0u);
+        return Result<ProcessInfo>::Err(update.code(), update.error());
+    }
+
+    if ((userCreationFlags & CREATE_SUSPENDED) == 0) {
+        if (auto resume = process.resume(); !resume) {
+            (void)process.terminate(~0u);
+            return Result<ProcessInfo>::Err(resume.code(), resume.error());
+        }
+    }
+
+    return Result<ProcessInfo>::Ok(std::move(process));
+}
+
+} // namespace
+
+auto ImportTableInjector::CreateProcessWithDlls(
+    const ProcessCreateOptions&                  options,
+    const std::span<const std::filesystem::path> dlls
+) -> Result<ProcessInfo> {
+    return CreateProcessWithDllsImpl(
+        options.application,
+        options.commandLine,
+        options.processAttributes,
+        options.threadAttributes,
+        options.inheritHandles,
+        options.creationFlags,
+        options.environment,
+        options.currentDirectory,
+        options.startupInfo,
+        nullptr,
+        options.parentProcess,
+        false,
+        dlls
+    );
+}
+
+auto ImportTableInjector::CreateProcessWithDlls(
+    const ProcessCreateExOptions&                options,
+    const std::span<const std::filesystem::path> dlls
+) -> Result<ProcessInfo> {
+    return CreateProcessWithDllsImpl(
+        options.application,
+        options.commandLine,
+        options.processAttributes,
+        options.threadAttributes,
+        options.inheritHandles,
+        options.creationFlags,
+        options.environment,
+        options.currentDirectory,
+        options.startupInfo.StartupInfo,
+        options.startupInfo.lpAttributeList,
+        options.parentProcess,
+        true,
+        dlls
+    );
+}
+
+auto ImportTableInjector::UpdateSuspendedProcessWithDlls(
+    HANDLE                                       process,
+    const std::span<const std::filesystem::path> dlls
+) -> Result<void> {
+    auto converted = ConvertDllPathsForImportTable(dlls);
+    if (!converted) return Result<void>::Err(converted.code(), converted.error());
+    return UpdateSuspendedProcessWithConvertedDlls(process, std::span<const std::string>(converted.value()));
 }
 
 auto ImportTableInjector::RestoreAfterWith() -> Result<void> {
