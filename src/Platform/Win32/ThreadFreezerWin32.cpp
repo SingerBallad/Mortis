@@ -1,8 +1,11 @@
 #include <Mortis/Hook/ThreadFreezer.hpp>
 #include <Mortis/Platform/Win32Utils.hpp>
 
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
 #include <utility>
-#include <vector>
 
 // clang-format off
 #define WIN32_LEAN_AND_MEAN
@@ -15,6 +18,8 @@
 namespace Mortis::HookEngine {
 
 namespace {
+
+constexpr std::size_t kMaxFrozenThreads = 4096;
 
 /// @brief NtGetNextThread — fast thread enumeration (Vista+).
 using NtGetNextThread_t = NTSTATUS(NTAPI*)(
@@ -31,7 +36,7 @@ auto GetNtGetNextThread() -> NtGetNextThread_t {
     return fn;
 }
 
-auto GetIp(const CONTEXT& ctx) -> std::uint64_t {
+auto GetIp(const CONTEXT& ctx) noexcept -> std::uint64_t {
 #ifdef MORTIS_ARCH_X64
     return ctx.Rip;
 #else
@@ -39,7 +44,7 @@ auto GetIp(const CONTEXT& ctx) -> std::uint64_t {
 #endif
 }
 
-void SetIp(CONTEXT& ctx, std::uint64_t ip) {
+void SetIp(CONTEXT& ctx, const std::uint64_t ip) noexcept {
 #ifdef MORTIS_ARCH_X64
     ctx.Rip = ip;
 #else
@@ -50,44 +55,47 @@ void SetIp(CONTEXT& ctx, std::uint64_t ip) {
 #ifdef MORTIS_ARCH_ARM64
 /// @brief Return address (link register) of a frozen thread.
 /// Part of CONTEXT_CONTROL on ARM64.
-auto GetLr(const CONTEXT& ctx) -> std::uint64_t { return ctx.Lr; }
+auto GetLr(const CONTEXT& ctx) noexcept -> std::uint64_t { return ctx.Lr; }
 #endif
 
-/// @brief The one process-wide buffer holding the currently frozen thread
-///        handles. Freezes are serialized by the hook mutex, so exactly one
-///        freezer uses it at a time.
-std::vector<void*> g_frozenHandles;
+/// Static .bss buffers serialized by HookMutex() — zero heap allocations/frees while threads are suspended.
+HANDLE      g_candidateHandles[kMaxFrozenThreads]{};
+HANDLE      g_frozenHandles[kMaxFrozenThreads]{};
+std::size_t g_frozenCount = 0;
 
-/// @brief Address range [base, end) of ntdll in this process (cached).
-auto NtdllRange() -> std::pair<std::uint64_t, std::uint64_t> {
-    static const auto range = [] -> std::pair<std::uint64_t, std::uint64_t> {
-        HMODULE mod = GetModuleHandleW(L"ntdll.dll");
-        if (!mod) return {0, 0};
-        const auto  base = reinterpret_cast<std::uint64_t>(mod);
-        const auto* dos  = reinterpret_cast<const IMAGE_DOS_HEADER*>(mod);
-        if (dos->e_magic != IMAGE_DOS_SIGNATURE) return {0, 0};
-        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
-        if (nt->Signature != IMAGE_NT_SIGNATURE) return {0, 0};
-        return {base, base + nt->OptionalHeader.SizeOfImage};
-    }();
-    return range;
-}
-
-/// @brief Whether an instruction pointer lies inside ntdll.
-auto IsInNtdll(const std::uint64_t ip) -> bool {
-    const auto [lo, hi] = NtdllRange();
-    return lo != 0 && ip >= lo && ip < hi;
+/// @brief Suspend all candidate handles in place with zero heap operations,
+///        performing a GetThreadContext barrier so remote CPU cores have stopped retiring user code.
+void SuspendCandidates(const std::size_t candidateCount) noexcept {
+    for (std::size_t i = 0; i < candidateCount; ++i) {
+        HANDLE h = g_candidateHandles[i];
+        if (SuspendThread(h) == static_cast<DWORD>(-1)) {
+            CloseHandle(h);
+            continue;
+        }
+        // GetThreadContext forces the Windows kernel APC barrier to wait until the thread
+        // is off-CPU on SMP systems before we inspect IPs or overwrite code pages.
+        CONTEXT ctx{};
+        ctx.ContextFlags = CONTEXT_CONTROL;
+        if (!GetThreadContext(h, &ctx)) {
+            ResumeThread(h);
+            CloseHandle(h);
+            continue;
+        }
+        g_frozenHandles[g_frozenCount++] = h;
+    }
 }
 
 /// @brief Enumerate threads using NtGetNextThread (fast path).
-/// @return true if threads were enumerated, false if API not available.
-auto EnumerateFast(std::vector<void*>& handles) -> bool {
+/// @return 1 on success, 0 if API unavailable, -1 on kMaxFrozenThreads overflow.
+auto EnumerateFast() noexcept -> int {
     auto ntGetNextThread = GetNtGetNextThread();
-    if (!ntGetNextThread) return false;
+    if (!ntGetNextThread) return 0;
 
-    const DWORD           currentTid = GetCurrentThreadId();
-    HANDLE                hProcess   = GetCurrentProcess();
-    HANDLE                hThread    = nullptr;
+    const DWORD           currentTid     = GetCurrentThreadId();
+    HANDLE                hProcess       = GetCurrentProcess();
+    HANDLE                hThread        = nullptr;
+    std::size_t           candidateCount = 0;
+    bool                  overflowed     = false;
     constexpr ACCESS_MASK kAccess =
         THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_QUERY_INFORMATION;
 
@@ -102,62 +110,94 @@ auto EnumerateFast(std::vector<void*>& handles) -> bool {
 
         hThread = hNext;
 
-        // Skip the calling thread.
         if (GetThreadId(hThread) == currentTid) continue;
 
-        // Duplicate so the handle stays valid after the iterator advances.
         HANDLE hDup = nullptr;
         if (DuplicateHandle(hProcess, hThread, hProcess, &hDup, kAccess, FALSE, 0)) {
-            handles.push_back(static_cast<void*>(hDup));
+            if (candidateCount < kMaxFrozenThreads) {
+                g_candidateHandles[candidateCount++] = hDup;
+            } else {
+                CloseHandle(hDup);
+                overflowed = true;
+            }
         }
     }
     if (hThread) CloseHandle(hThread);
 
-    std::size_t kept = 0;
-    for (std::size_t i = 0; i < handles.size(); ++i) {
-        auto* h = static_cast<HANDLE>(handles[i]);
-        if (SuspendThread(h) == static_cast<DWORD>(-1)) {
-            CloseHandle(h);
-            continue;
-        }
-        CONTEXT ctx{};
-        ctx.ContextFlags = CONTEXT_CONTROL;
-        if (GetThreadContext(h, &ctx) && IsInNtdll(GetIp(ctx))) {
-            ResumeThread(h);
-            CloseHandle(h);
-            continue;
-        }
-        handles[kept++] = h;
+    if (overflowed) {
+        for (std::size_t i = 0; i < candidateCount; ++i) CloseHandle(g_candidateHandles[i]);
+        return -1;
     }
-    handles.resize(kept);
-    return true;
+
+    SuspendCandidates(candidateCount);
+    return 1;
+}
+
+auto RemapIP(
+    const std::uint64_t               ip,
+    const std::uint64_t               srcBase,
+    const std::size_t                 srcSize,
+    const std::uint64_t               dstBase,
+    const std::span<const AlignEntry> alignMap,
+    const bool                        reverse
+) noexcept -> std::uint64_t {
+    if (ip < srcBase || ip >= srcBase + srcSize) return 0;
+
+    const auto offset = ip - srcBase;
+
+    for (std::size_t i = 0; i + 1 < alignMap.size(); ++i) {
+        std::uint8_t loSrc, hiSrc, loDst;
+        if (!reverse) {
+            loSrc = alignMap[i].targetOffset;
+            hiSrc = alignMap[i + 1].targetOffset;
+            loDst = alignMap[i].trampolineOffset;
+        } else {
+            loSrc = alignMap[i].trampolineOffset;
+            hiSrc = alignMap[i + 1].trampolineOffset;
+            loDst = alignMap[i].targetOffset;
+        }
+        if (offset >= loSrc && offset < hiSrc) {
+            return dstBase + loDst + (offset - loSrc);
+        }
+    }
+
+    if (!alignMap.empty()) {
+        const auto sentinelSrc =
+            static_cast<std::uint8_t>(reverse ? alignMap.back().trampolineOffset : alignMap.back().targetOffset);
+        if (offset == sentinelSrc) {
+            const auto sentinelDst =
+                static_cast<std::uint8_t>(reverse ? alignMap.back().targetOffset : alignMap.back().trampolineOffset);
+            return dstBase + sentinelDst;
+        }
+    }
+    return 0;
 }
 
 } // anonymous namespace
 
 auto ThreadFreezer::Create() -> Result<ThreadFreezer> {
     ThreadFreezer freezer;
+    g_frozenCount = 0;
 
-    // Reuse the process-wide buffer (its capacity persists; clearing frees
-    // nothing). This runs before any suspend, so the growth EnumerateFast may
-    // still do is safe. Mark this object the freeze owner.
-    g_frozenHandles.clear();
-    freezer.active_ = true;
+    const int fastStatus = EnumerateFast();
+    if (fastStatus < 0) {
+        return Result<ThreadFreezer>::Err(
+            ErrorCode::HookInstallFailed,
+            "Process thread count exceeds kMaxFrozenThreads (" + std::to_string(kMaxFrozenThreads) + ")"
+        );
+    }
 
-    if (!EnumerateFast(g_frozenHandles)) {
-        // Fallback: Toolhelp snapshot (slower, but universally available).
+    if (fastStatus == 0) {
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if (snap == INVALID_HANDLE_VALUE) {
             return Result<ThreadFreezer>::Err(ErrorCode::HookInstallFailed, "CreateToolhelp32Snapshot failed");
         }
 
-        DWORD currentTid = GetCurrentThreadId();
-        DWORD currentPid = GetCurrentProcessId();
+        const DWORD currentTid     = GetCurrentThreadId();
+        const DWORD currentPid     = GetCurrentProcessId();
+        std::size_t candidateCount = 0;
+        bool        overflowed     = false;
 
-        // Same two-phase, heap-op-free discipline as EnumerateFast (see there):
-        // open every target thread into the static buffer while nothing is
-        // frozen, then suspend in place with no alloc OR free.
-        auto&         handles = g_frozenHandles;
         THREADENTRY32 te{};
         te.dwSize = sizeof(te);
         if (Thread32First(snap, &te)) {
@@ -167,44 +207,41 @@ auto ThreadFreezer::Create() -> Result<ThreadFreezer> {
 
                 HANDLE hThread =
                     OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, te.th32ThreadID);
-                if (hThread) handles.push_back(static_cast<void*>(hThread));
+                if (hThread) {
+                    if (candidateCount < kMaxFrozenThreads) {
+                        g_candidateHandles[candidateCount++] = hThread;
+                    } else {
+                        CloseHandle(hThread);
+                        overflowed = true;
+                    }
+                }
             } while (Thread32Next(snap, &te));
         }
         CloseHandle(snap);
 
-        std::size_t kept = 0;
-        for (std::size_t i = 0; i < handles.size(); ++i) {
-            auto* hThread = static_cast<HANDLE>(handles[i]);
-            if (SuspendThread(hThread) == static_cast<DWORD>(-1)) {
-                CloseHandle(hThread);
-                continue;
-            }
-            CONTEXT ctx{};
-            ctx.ContextFlags = CONTEXT_CONTROL;
-            if (GetThreadContext(hThread, &ctx) && IsInNtdll(GetIp(ctx))) {
-                ResumeThread(hThread); // in the loader/heap/syscall — don't freeze (see EnumerateFast)
-                CloseHandle(hThread);
-                continue;
-            }
-            handles[kept++] = hThread;
+        if (overflowed) {
+            for (std::size_t i = 0; i < candidateCount; ++i) CloseHandle(g_candidateHandles[i]);
+            return Result<ThreadFreezer>::Err(
+                ErrorCode::HookInstallFailed,
+                "Process thread count exceeds kMaxFrozenThreads (" + std::to_string(kMaxFrozenThreads) + ")"
+            );
         }
-        handles.resize(kept);
+
+        SuspendCandidates(candidateCount);
     }
 
+    freezer.active_ = true;
     return Result<ThreadFreezer>::Ok(std::move(freezer));
 }
 
 ThreadFreezer::~ThreadFreezer() {
-    if (!active_) return; // moved-from husk: owns no freeze.
+    if (!active_) return;
 
-    for (auto* h : g_frozenHandles) {
-        ResumeThread(static_cast<HANDLE>(h));
-        CloseHandle(static_cast<HANDLE>(h));
+    for (std::size_t i = 0; i < g_frozenCount; ++i) {
+        ResumeThread(g_frozenHandles[i]);
+        CloseHandle(g_frozenHandles[i]);
     }
-    // clear() drops the handle values (trivial elements) and keeps the buffer's
-    // capacity — no heap free, which matters because a thread we just resumed
-    // may still hold the heap lock for an instant.
-    g_frozenHandles.clear();
+    g_frozenCount = 0;
 }
 
 void ThreadFreezer::remapThreadIPs(
@@ -213,50 +250,47 @@ void ThreadFreezer::remapThreadIPs(
     void*                             trampoline,
     const std::span<const AlignEntry> alignMap
 ) const {
+    if (!active_ || alignMap.empty()) return;
+
     const auto targetAddr     = reinterpret_cast<std::uint64_t>(target);
     const auto trampolineAddr = reinterpret_cast<std::uint64_t>(trampoline);
 
-    for (auto* h : g_frozenHandles) {
+    for (std::size_t i = 0; i < g_frozenCount; ++i) {
         CONTEXT ctx{};
         ctx.ContextFlags = CONTEXT_CONTROL;
-        if (!GetThreadContext(h, &ctx)) continue;
+        if (!GetThreadContext(g_frozenHandles[i], &ctx)) continue;
 
         const auto ip = GetIp(ctx);
-        if (ip < targetAddr || ip >= targetAddr + prologueSize) continue;
-
-        const auto offset = static_cast<std::uint8_t>(ip - targetAddr);
-        for (const auto& [targetOffset, trampolineOffset] : alignMap) {
-            if (targetOffset == offset) {
-                SetIp(ctx, trampolineAddr + trampolineOffset);
-                SetThreadContext(h, &ctx);
-                break;
-            }
+        if (const auto remapped = RemapIP(ip, targetAddr, prologueSize, trampolineAddr, alignMap, false);
+            remapped != 0) {
+            SetIp(ctx, remapped);
+            SetThreadContext(g_frozenHandles[i], &ctx);
         }
     }
 }
 
 void ThreadFreezer::remapRange(const std::uint64_t lo, const std::uint64_t hi, const std::uint64_t dest) const {
-    if (lo >= hi) return;
+    if (!active_ || lo >= hi) return;
 
-    for (auto* h : g_frozenHandles) {
+    for (std::size_t i = 0; i < g_frozenCount; ++i) {
         CONTEXT ctx{};
         ctx.ContextFlags = CONTEXT_CONTROL;
-        if (!GetThreadContext(h, &ctx)) continue;
+        if (!GetThreadContext(g_frozenHandles[i], &ctx)) continue;
 
         if (const auto ip = GetIp(ctx); ip >= lo && ip < hi) {
             SetIp(ctx, dest);
-            SetThreadContext(h, &ctx);
+            SetThreadContext(g_frozenHandles[i], &ctx);
         }
     }
 }
 
 auto ThreadFreezer::anyThreadInRange(const std::uint64_t lo, const std::uint64_t hi) const -> bool {
-    if (lo >= hi) return false;
+    if (!active_ || lo >= hi) return false;
 
-    for (auto* h : g_frozenHandles) {
+    for (std::size_t i = 0; i < g_frozenCount; ++i) {
         CONTEXT ctx{};
         ctx.ContextFlags = CONTEXT_CONTROL;
-        if (!GetThreadContext(h, &ctx)) continue;
+        if (!GetThreadContext(g_frozenHandles[i], &ctx)) continue;
         if (const auto ip = GetIp(ctx); ip >= lo && ip < hi) return true;
 #ifdef MORTIS_ARCH_ARM64
         if (const auto lr = GetLr(ctx); lr >= lo && lr < hi) return true;
@@ -270,27 +304,22 @@ void ThreadFreezer::reverseRemapThreadIPs(
     void*                             target,
     const std::span<const AlignEntry> alignMap
 ) const {
-    if (alignMap.empty()) return;
+    if (!active_ || alignMap.empty()) return;
 
     const auto trampolineAddr = reinterpret_cast<std::uint64_t>(trampoline);
     const auto targetAddr     = reinterpret_cast<std::uint64_t>(target);
     const auto relocatedSize  = static_cast<std::size_t>(alignMap.back().trampolineOffset);
 
-    for (auto* h : g_frozenHandles) {
+    for (std::size_t i = 0; i < g_frozenCount; ++i) {
         CONTEXT ctx{};
         ctx.ContextFlags = CONTEXT_CONTROL;
-        if (!GetThreadContext(h, &ctx)) continue;
+        if (!GetThreadContext(g_frozenHandles[i], &ctx)) continue;
 
         const auto ip = GetIp(ctx);
-        if (ip < trampolineAddr || ip >= trampolineAddr + relocatedSize) continue;
-
-        const auto offset = static_cast<std::uint8_t>(ip - trampolineAddr);
-        for (const auto& [targetOffset, trampolineOffset] : alignMap) {
-            if (trampolineOffset == offset) {
-                SetIp(ctx, targetAddr + targetOffset);
-                SetThreadContext(h, &ctx);
-                break;
-            }
+        if (const auto remapped = RemapIP(ip, trampolineAddr, relocatedSize, targetAddr, alignMap, true);
+            remapped != 0) {
+            SetIp(ctx, remapped);
+            SetThreadContext(g_frozenHandles[i], &ctx);
         }
     }
 }

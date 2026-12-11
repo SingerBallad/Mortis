@@ -311,26 +311,18 @@ auto Install(
     }
 
     // Freeze threads + remap IPs + patch entry.
-#ifdef MORTIS_OS_LINUX
-    const auto patchAddr = reinterpret_cast<Address>(originalTarget);
-    const auto patchSize = jumpBytes.size();
-    auto       oldProt   = Process::QueryProtection(patchAddr);
-    if (!oldProt) {
+    // Unprotect target page BEFORE freezing threads on Windows/Linux so zero user-mode locks
+    // or allocations run while arbitrary threads are suspended.
+    auto writeWindow = ScopedCodeWriteWindow::Create(originalTarget, jumpBytes.size());
+    if (!writeWindow) {
         TrampolineAllocator::Instance().free(slot.data());
-        return Result<void>::Err(oldProt.error());
+        return Result<void>::Err(writeWindow.code(), writeWindow.error());
     }
-    if (auto setProt = Process::SetProtectionRaw(patchAddr, patchSize, MemoryProtection::ReadWriteExec); !setProt) {
-        TrampolineAllocator::Instance().free(slot.data());
-        return Result<void>::Err(setProt.error());
-    }
-#endif
+
     Result<void> patchResult = Result<void>::Ok();
     {
         auto freezerResult = ThreadFreezer::Create();
         if (!freezerResult) {
-#ifdef MORTIS_OS_LINUX
-            (void)Process::SetProtectionRaw(patchAddr, patchSize, oldProt.value());
-#endif
             TrampolineAllocator::Instance().free(slot.data());
             return Result<void>::Err(freezerResult.code(), freezerResult.error());
         }
@@ -339,15 +331,14 @@ auto Install(
         auto* trampolineEntry = slot.data() + entryOffset;
         freezer.remapThreadIPs(originalTarget, prologue.totalBytes, trampolineEntry, alignMap);
 
-#ifdef MORTIS_OS_LINUX
-        patchResult = PatchEntryAssumeWritable(originalTarget, std::span<const std::uint8_t>(jumpBytes));
-#else
-        patchResult = PatchEntry(originalTarget, std::span<const std::uint8_t>(jumpBytes));
-#endif
+        if (writeWindow->isPreWritable()) {
+            patchResult = PatchEntryAssumeWritable(originalTarget, std::span<const std::uint8_t>(jumpBytes));
+        } else {
+            patchResult = PatchEntry(originalTarget, std::span<const std::uint8_t>(jumpBytes));
+        }
     }
-#ifdef MORTIS_OS_LINUX
-    (void)Process::SetProtectionRaw(patchAddr, patchSize, oldProt.value());
-#endif
+    writeWindow = Result<ScopedCodeWriteWindow>::Err(ErrorCode::Unknown, ""); // restore protection now
+
     if (!patchResult) {
         TrampolineAllocator::Instance().free(slot.data());
         return Result<void>::Err(patchResult.code(), patchResult.error());
@@ -418,84 +409,94 @@ auto Remove(void*& target, const void* detour) -> Result<void> {
         return Result<void>::Ok();
     }
 
+    bool quiescent = false;
     {
         const std::uint64_t kDispatchStubProbe = dispatchSpan != 0 ? dispatchSpan : 4096;
         constexpr int       kMaxFreezeAttempts = 100000;
-#ifdef MORTIS_OS_LINUX
-        const auto patchAddr = reinterpret_cast<Address>(entry->originalTarget);
-        const auto patchSize = entry->savedPrologue.size();
-        auto       oldProt   = Process::QueryProtection(patchAddr);
-        if (!oldProt) {
-            return Result<void>::Err(oldProt.error());
+
+        auto writeWindow = ScopedCodeWriteWindow::Create(entry->originalTarget, entry->savedPrologue.size());
+        if (!writeWindow) {
+            return Result<void>::Err(writeWindow.code(), writeWindow.error());
         }
-        if (const auto setProt = Process::SetProtectionRaw(patchAddr, patchSize, MemoryProtection::ReadWriteExec);
-            !setProt) {
-            return Result<void>::Err(setProt.error());
-        }
-#endif
-        const auto trampolineBase = reinterpret_cast<std::uint64_t>(entry->trampoline);
-        const auto originalEntry  = reinterpret_cast<std::uint64_t>(entry->originalTarget);
-        const auto dispatchLo     = reinterpret_cast<std::uint64_t>(detour);
-        const auto dispatchHi     = dispatchLo + kDispatchStubProbe;
+
+        const auto  trampolineBase     = reinterpret_cast<std::uint64_t>(entry->trampoline);
+        const auto  trampolineEntryPtr = reinterpret_cast<std::uint64_t>(target);
+        const auto  relocatedSize      = entry->alignMap.empty()
+                                           ? std::size_t{0}
+                                           : static_cast<std::size_t>(entry->alignMap.back().trampolineOffset);
+        const auto  jumpBackLo         = trampolineEntryPtr + relocatedSize;
+        const auto  jumpBackHi         = trampolineBase + entry->trampolineSize;
+        const auto  codeAfterAddr      = reinterpret_cast<std::uint64_t>(entry->codeAfterPrologue);
+        const auto  originalEntry      = reinterpret_cast<std::uint64_t>(entry->originalTarget);
+        const auto  dispatchLo         = reinterpret_cast<std::uint64_t>(detour);
+        const auto  dispatchHi         = dispatchLo + kDispatchStubProbe;
+        const auto* resolvedDetour     = SkipJumpStubsSafe(const_cast<void*>(detour));
+        const auto  resolvedDispatchLo = reinterpret_cast<std::uint64_t>(resolvedDetour);
+        const auto  resolvedDispatchHi =
+            resolvedDispatchLo + (resolvedDispatchLo != dispatchLo ? 4096ULL : kDispatchStubProbe);
 
         bool unpatched = false;
-        bool freed     = false;
-        for (int attempt = 0; attempt < kMaxFreezeAttempts && !freed; ++attempt) {
-            auto freezerResult = ThreadFreezer::Create();
-            if (!freezerResult) {
-#ifdef MORTIS_OS_LINUX
-                (void)Process::SetProtectionRaw(patchAddr, patchSize, oldProt.value());
-#endif
-                return Result<void>::Err(freezerResult.code(), freezerResult.error());
-            }
-            auto& freezer = *freezerResult;
-
-            auto* trampolineEntry = static_cast<std::uint8_t*>(target);
-            freezer.reverseRemapThreadIPs(trampolineEntry, entry->originalTarget, entry->alignMap);
-            freezer.remapRange(trampolineBase, trampolineBase + entry->entryOffset, originalEntry);
-
-            if (!unpatched) {
-#ifdef MORTIS_OS_LINUX
-                auto unpatchResult = UnpatchEntryAssumeWritable(
-                    entry->originalTarget,
-                    std::span<const std::uint8_t>(entry->savedPrologue)
-                );
-#else
-                auto unpatchResult =
-                    UnpatchEntry(entry->originalTarget, std::span<const std::uint8_t>(entry->savedPrologue));
-#endif
-                if (!unpatchResult) {
-#ifdef MORTIS_OS_LINUX
-                    (void)Process::SetProtectionRaw(patchAddr, patchSize, oldProt.value());
-#endif
-                    return Result<void>::Err(unpatchResult.code(), unpatchResult.error());
+        for (int attempt = 0; attempt < kMaxFreezeAttempts && !quiescent; ++attempt) {
+            {
+                auto freezerResult = ThreadFreezer::Create();
+                if (!freezerResult) {
+                    return Result<void>::Err(freezerResult.code(), freezerResult.error());
                 }
-                unpatched = true;
-            }
+                auto& freezer = *freezerResult;
 
-            const bool busy = (activeCounter != nullptr && activeCounter->load(std::memory_order_acquire) != 0)
-                           || freezer.anyThreadInRange(dispatchLo, dispatchHi);
-            if (!busy) {
-                // Nothing executes the hook path — safe to free while still frozen.
-                TrampolineAllocator::Instance().free(entry->trampoline);
-                freed = true;
+                auto* trampolineEntry = static_cast<std::uint8_t*>(target);
+                freezer.reverseRemapThreadIPs(trampolineEntry, entry->originalTarget, entry->alignMap);
+                freezer.remapRange(trampolineBase, trampolineBase + entry->entryOffset, originalEntry);
+                if (codeAfterAddr != 0 && jumpBackLo < jumpBackHi) {
+                    freezer.remapRange(jumpBackLo, jumpBackHi, codeAfterAddr);
+                }
+
+                if (!unpatched) {
+                    auto unpatchResult =
+                        writeWindow->isPreWritable()
+                            ? UnpatchEntryAssumeWritable(
+                                  entry->originalTarget,
+                                  std::span<const std::uint8_t>(entry->savedPrologue)
+                              )
+                            : UnpatchEntry(entry->originalTarget, std::span<const std::uint8_t>(entry->savedPrologue));
+                    if (!unpatchResult) {
+                        return Result<void>::Err(unpatchResult.code(), unpatchResult.error());
+                    }
+                    unpatched = true;
+                }
+
+                const bool inDispatch = freezer.anyThreadInRange(dispatchLo, dispatchHi)
+                                     || (resolvedDispatchLo != dispatchLo
+                                         && freezer.anyThreadInRange(resolvedDispatchLo, resolvedDispatchHi));
+                const bool busy =
+                    (activeCounter != nullptr && activeCounter->load(std::memory_order_acquire) != 0) || inDispatch;
+                if (!busy) {
+                    quiescent = true;
+                }
+            } // Destroy ThreadFreezer (resume all threads!) BEFORE waiting for activeCounter to drain.
+
+            if (!quiescent) {
+                if (activeCounter != nullptr) {
+                    while (activeCounter->load(std::memory_order_acquire) != 0) {
+                        std::this_thread::yield();
+                    }
+                } else {
+                    std::this_thread::yield();
+                }
             }
-            if (!freed) std::this_thread::yield();
         }
-#ifdef MORTIS_OS_LINUX
-        (void)Process::SetProtectionRaw(patchAddr, patchSize, oldProt.value());
-#endif
     }
 
-    // Clear the chain node.
-    entry->chain.erase(std::ranges::find_if(entry->chain, [detour](const ChainNode& n) {
-        return n.detourRawFn == detour;
-    }));
-
-    // Restore target pointer to original function.
-    auto* originalTarget = entry->originalTarget;
+    auto* trampolineToFree = entry->trampoline;
+    auto* originalTarget   = entry->originalTarget;
     HookRegistry::Instance().remove(target);
     target = originalTarget;
+
+    if (!quiescent) {
+        return Result<void>::Err(ErrorCode::HookRemoveFailed, "Timed out draining in-flight hook calls");
+    }
+
+    TrampolineAllocator::Instance().free(trampolineToFree);
 
     return Result<void>::Ok();
 }

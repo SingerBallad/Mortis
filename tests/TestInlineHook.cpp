@@ -257,12 +257,12 @@ TEST(InlineHook, DarwinSharedCacheFunction) {
 }
 #endif
 
-#ifdef MORTIS_ARCH_ARM64
+#if defined(MORTIS_ARCH_ARM64) && (defined(MORTIS_COMPILER_CLANG) || defined(MORTIS_COMPILER_GCC))
 namespace {
 
 // ARM64 function whose prologue starts with PC-relative ADR + CBZ + TBZ instructions,
-// exercising ARM64 instruction relocation into MAP_JIT / W^X trampolines on Apple Silicon.
-__attribute__((noinline)) int Arm64PcRelativePrologueFn(int x) {
+// exercising ARM64 instruction relocation into MAP_JIT / W^X trampolines on ARM64 Clang/GCC.
+MORTIS_NOINLINE int Arm64PcRelativePrologueFn(int x) {
     int out = 0;
     __asm__ volatile(
         "adr x9, 1f\n\t"
