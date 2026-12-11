@@ -1,4 +1,8 @@
+#include <Mortis/Config.hpp>
+#ifdef MORTIS_ARCH_ARM64
+
 #include <Mortis/Arch/ARM64.hpp>
+#include <Mortis/Hook/TrampolineAllocator.hpp>
 #include <Mortis/Hook/TrampolineWriter.hpp>
 
 #include <algorithm>
@@ -25,11 +29,6 @@ auto WriteTrampoline(
     const std::uint64_t              jumpBackTo,
     const std::uint64_t              detourAddr
 ) -> Result<TrampolineLayout> {
-    // ARM64 two-level layout (consistent with x64 Detours pattern):
-    // [code-in 16B]   LDR X17, #8; BR X17; .quad detourAddr
-    // [prologue]      <relocated bytes>
-    // [jump-back 16B] LDR X17, #8; BR X17; .quad jumpBackTo
-
     if (const auto totalNeeded = ARM64::kAbsBranchSize + relocated.size() + ARM64::kAbsBranchSize;
         slot.size() < totalNeeded) {
         return Result<TrampolineLayout>::Err(
@@ -38,7 +37,7 @@ auto WriteTrampoline(
         );
     }
 
-    std::memset(slot.data(), 0x00, slot.size());
+    std::vector<std::uint8_t> buf(slot.size(), 0x00);
 
     TrampolineLayout layout;
     std::size_t      cursor = 0;
@@ -46,24 +45,25 @@ auto WriteTrampoline(
     // Code-in: LDR X17, #8; BR X17; .quad detourAddr
     layout.codeInOffset = cursor;
     WriteAbsBranchARM64(
-        std::span<std::uint8_t, ARM64::kAbsBranchSize>(slot.data() + cursor, ARM64::kAbsBranchSize),
+        std::span<std::uint8_t, ARM64::kAbsBranchSize>(buf.data() + cursor, ARM64::kAbsBranchSize),
         detourAddr
     );
     cursor += ARM64::kAbsBranchSize;
 
     // Relocated prologue.
     layout.entryOffset = cursor;
-    std::memcpy(slot.data() + cursor, relocated.data(), relocated.size());
+    std::memcpy(buf.data() + cursor, relocated.data(), relocated.size());
     cursor += relocated.size();
 
     // Jump-back: LDR X17, #8; BR X17; .quad jumpBackTo
     WriteAbsBranchARM64(
-        std::span<std::uint8_t, ARM64::kAbsBranchSize>(slot.data() + cursor, ARM64::kAbsBranchSize),
+        std::span<std::uint8_t, ARM64::kAbsBranchSize>(buf.data() + cursor, ARM64::kAbsBranchSize),
         jumpBackTo
     );
     cursor += ARM64::kAbsBranchSize;
 
     layout.totalUsed = cursor;
+    TrampolineAllocator::Instance().writeMemory(slot.data(), buf.data(), buf.size());
     return Result<TrampolineLayout>::Ok(layout);
 }
 
@@ -103,3 +103,5 @@ auto BuildEntryJump([[maybe_unused]] const std::uint64_t target, const std::uint
 }
 
 } // namespace Mortis::HookEngine
+
+#endif // MORTIS_ARCH_ARM64

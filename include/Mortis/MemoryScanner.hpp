@@ -76,14 +76,16 @@ using SignatureView = std::span<const SignatureElement>;
 /// @brief Memory scan alignment options.
 enum class ScanAlignment : std::uint8_t {
     X1  = 1,  ///< Byte-aligned (default).
+    X4  = 4,  ///< 4-byte-aligned (ARM64 instruction width).
     X16 = 16, ///< 16-byte-aligned (faster).
 };
 
 /// @brief Bitmask hints for scanner optimizations.
 enum class ScanHint : std::uint64_t {
-    None   = 0,
-    X86_64 = 1 << 0, ///< x86_64 code heuristics.
-    Pair0  = 1 << 1, ///< Byte-pair scan from signature start.
+    None    = 0,
+    X86_64  = 1 << 0, ///< x86_64 code heuristics.
+    Pair0   = 1 << 1, ///< Byte-pair scan from signature start.
+    AArch64 = 1 << 2, ///< AArch64 code heuristics.
 };
 
 constexpr auto operator|(const ScanHint a, const ScanHint b) noexcept -> ScanHint {

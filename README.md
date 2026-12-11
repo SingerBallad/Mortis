@@ -4,7 +4,7 @@ Modern C++23 cross-platform hooking and reverse engineering library.
 
 Inline hooks, import hooks, memory patching, pattern scanning, and process introspection — zero-boilerplate type safety, RAII resource management, `std::expected`-based error handling.
 
-**Platforms:** Windows / Linux &nbsp;&times;&nbsp; x64 / ARM64
+**Platforms:** Windows / Linux / macOS &nbsp;&times;&nbsp; x64 / ARM64
 
 ---
 
@@ -13,15 +13,15 @@ Inline hooks, import hooks, memory patching, pattern scanning, and process intro
 ### Requirements
 
 - C++23 compiler (MSVC 19.36+, Clang 17+, GCC 13+)
-- CMake 3.20+
+- CMake 3.23+
 
 All dependencies are fetched automatically via CMake `FetchContent`:
 
-| Dependency | Version | Purpose |
-|------------|---------|---------|
-| [Capstone](https://github.com/capstone-engine/capstone) | v6 | Disassembly engine |
-| [libhat](https://github.com/BasedInc/libhat) | v0.9.0 | Optimized pattern scanning |
-| [Google Test](https://github.com/google/googletest) | v1.15.2 | Unit tests (optional) |
+| Dependency                                              | Version | Purpose                    |
+|---------------------------------------------------------|---------|----------------------------|
+| [Capstone](https://github.com/capstone-engine/capstone) | v6      | Disassembly engine         |
+| [libhat](https://github.com/BasedInc/libhat)            | v0.11.1 | Optimized pattern scanning |
+| [Google Test](https://github.com/google/googletest)     | v1.15.2 | Unit tests (optional)      |
 
 ### Build
 
@@ -216,8 +216,8 @@ Mortis/
 ├── src/
 │   ├── Core/                   # Platform-neutral core logic
 │   ├── Hook/                   # Hook backend (Capstone-based)
-│   ├── Arch/{X64,ARM64}/       # Architecture-specific relocators
-│   └── Platform/{Win32,Linux}/ # OS-specific implementations
+│   ├── Arch/{X64,ARM64}/              # Architecture-specific relocators
+│   └── Platform/{Win32,Linux,Darwin}/ # OS-specific implementations
 ├── tests/                      # Google Test suite
 └── CMakeLists.txt
 ```

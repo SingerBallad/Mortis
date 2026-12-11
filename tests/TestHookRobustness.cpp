@@ -583,18 +583,31 @@ TEST(HookRobustness, MemberFunctionDisableEnable) {
     }
 }
 
-//  15. Import Hook Robustness (Windows only)
+//  15. Import Hook Robustness (Windows & macOS)
+
+#if defined(MORTIS_OS_WINDOWS) || defined(MORTIS_OS_MACOS)
 
 #ifdef MORTIS_OS_WINDOWS
-
-MORTIS_NOINLINE static DWORD CallGetCurrentProcessId_Robust() { return GetCurrentProcessId(); }
+using RobustPid                                        = DWORD;
+constexpr const char*            kRobustImportModule   = "kernel32.dll";
+constexpr const char*            kRobustImportFunction = "GetCurrentProcessId";
+MORTIS_NOINLINE static RobustPid CallGetCurrentProcessId_Robust() { return GetCurrentProcessId(); }
+#else
+using RobustPid                                        = pid_t;
+constexpr const char*            kRobustImportModule   = "libSystem.B.dylib";
+constexpr const char*            kRobustImportFunction = "getpid";
+MORTIS_NOINLINE static RobustPid CallGetCurrentProcessId_Robust() { return getpid(); }
+#endif
 
 TEST(HookRobustness, ImportHookConcurrentCalls) {
-    DWORD realPid = CallGetCurrentProcessId_Robust();
+    RobustPid realPid = CallGetCurrentProcessId_Robust();
 
-    auto hook = ImportHook::Create<DWORD()>("", "kernel32.dll", "GetCurrentProcessId", [](auto& original) -> DWORD {
-        return original() + 1;
-    });
+    auto hook = ImportHook::Create<RobustPid()>(
+        "",
+        kRobustImportModule,
+        kRobustImportFunction,
+        [](auto& original) -> RobustPid { return original() + 1; }
+    );
     ASSERT_TRUE(hook) << hook.error();
 
     constexpr int            kThreads = 4;
@@ -605,7 +618,7 @@ TEST(HookRobustness, ImportHookConcurrentCalls) {
     for (int t = 0; t < kThreads; ++t) {
         threads.emplace_back([&] {
             for (int i = 0; i < kCalls; ++i) {
-                DWORD pid = CallGetCurrentProcessId_Robust();
+                RobustPid pid = CallGetCurrentProcessId_Robust();
                 if (pid != realPid + 1) {
                     errors.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -617,11 +630,14 @@ TEST(HookRobustness, ImportHookConcurrentCalls) {
 }
 
 TEST(HookRobustness, ImportHookRapidToggle) {
-    DWORD realPid = CallGetCurrentProcessId_Robust();
+    RobustPid realPid = CallGetCurrentProcessId_Robust();
 
-    auto hook = ImportHook::Create<DWORD()>("", "kernel32.dll", "GetCurrentProcessId", [](auto& original) -> DWORD {
-        return original() + 42;
-    });
+    auto hook = ImportHook::Create<RobustPid()>(
+        "",
+        kRobustImportModule,
+        kRobustImportFunction,
+        [](auto& original) -> RobustPid { return original() + 42; }
+    );
     ASSERT_TRUE(hook) << hook.error();
 
     for (int i = 0; i < 50; ++i) {
@@ -633,20 +649,22 @@ TEST(HookRobustness, ImportHookRapidToggle) {
 }
 
 TEST(HookRobustness, ImportHookBackToBack) {
-    DWORD realPid = CallGetCurrentProcessId_Robust();
+    RobustPid realPid = CallGetCurrentProcessId_Robust();
 
     for (int i = 0; i < 20; ++i) {
-        auto hook =
-            ImportHook::Create<DWORD()>("", "kernel32.dll", "GetCurrentProcessId", [i](auto& original) -> DWORD {
-                return original() + static_cast<DWORD>(i);
-            });
+        auto hook = ImportHook::Create<RobustPid()>(
+            "",
+            kRobustImportModule,
+            kRobustImportFunction,
+            [i](auto& original) -> RobustPid { return original() + static_cast<RobustPid>(i); }
+        );
         ASSERT_TRUE(hook) << "iteration " << i << ": " << hook.error();
-        EXPECT_EQ(CallGetCurrentProcessId_Robust(), realPid + static_cast<DWORD>(i));
+        EXPECT_EQ(CallGetCurrentProcessId_Robust(), realPid + static_cast<RobustPid>(i));
     }
     EXPECT_EQ(CallGetCurrentProcessId_Robust(), realPid);
 }
 
-#endif // MORTIS_OS_WINDOWS
+#endif // MORTIS_OS_WINDOWS || MORTIS_OS_MACOS
 
 //  16. Double-disable / Double-enable Idempotency
 
@@ -1033,12 +1051,16 @@ TEST(HookRobustness, InstallRemoveUnderHeapStdioAndSignalContention) {
     }
 
 #ifndef MORTIS_OS_WINDOWS
-    // 2. glibc stdio (_IO_list_all + internal malloc) contention workers.
+    // 2. libc stdio (internal locks + malloc) contention workers.
     for (int i = 0; i < 2; ++i) {
         workers.emplace_back([&] {
             char line[128];
             while (!stop.load(std::memory_order_relaxed)) {
+#ifdef MORTIS_OS_MACOS
+                if (std::FILE* f = std::fopen("/etc/hosts", "r")) {
+#else
                 if (std::FILE* f = std::fopen("/proc/self/stat", "re")) {
+#endif
                     (void)std::fgets(line, sizeof(line), f);
                     std::fclose(f);
                 }
@@ -1046,19 +1068,23 @@ TEST(HookRobustness, InstallRemoveUnderHeapStdioAndSignalContention) {
         });
     }
 
-    // 3. Rapid RT-signal mask toggling workers (exercises blocked-pending laggard
-    //    drop AND verifies delayed delivery does not hit SIG_DFL and kill us).
+    // 3. Rapid signal mask toggling workers.
     for (int i = 0; i < 2; ++i) {
         workers.emplace_back([&] {
-            sigset_t rtSet;
-            sigemptyset(&rtSet);
+            sigset_t sigSet;
+            sigemptyset(&sigSet);
+#ifdef MORTIS_OS_LINUX
             for (int s = SIGRTMIN; s <= SIGRTMAX; ++s) {
-                sigaddset(&rtSet, s);
+                sigaddset(&sigSet, s);
             }
+#else
+            sigaddset(&sigSet, SIGUSR1);
+            sigaddset(&sigSet, SIGUSR2);
+#endif
             while (!stop.load(std::memory_order_relaxed)) {
-                pthread_sigmask(SIG_BLOCK, &rtSet, nullptr);
+                pthread_sigmask(SIG_BLOCK, &sigSet, nullptr);
                 std::this_thread::yield();
-                pthread_sigmask(SIG_UNBLOCK, &rtSet, nullptr);
+                pthread_sigmask(SIG_UNBLOCK, &sigSet, nullptr);
             }
         });
     }

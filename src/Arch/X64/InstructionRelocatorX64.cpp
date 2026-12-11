@@ -1,5 +1,3 @@
-/// @brief x64 instruction relocation: RIP-relative, JMP/CALL rel32, Jcc, LOOP/JECXZ.
-
 #include <Mortis/Arch/X64.hpp>
 #include <Mortis/Hook/InstructionRelocator.hpp>
 
@@ -80,7 +78,6 @@ auto RelocateInstructions(const PrologueInfo& prologue, const std::uint64_t tram
 
         const auto newPC = trampolineBase + result.code.size();
 
-        // 1. LOOP / JECXZ
         if (insn.id == X86_INS_LOOP || insn.id == X86_INS_LOOPE || insn.id == X86_INS_LOOPNE || insn.id == X86_INS_JECXZ
             || insn.id == X86_INS_JRCXZ) {
             const auto relByte = static_cast<std::int8_t>(bytesData[instrSize - 1]);
@@ -97,7 +94,6 @@ auto RelocateInstructions(const PrologueInfo& prologue, const std::uint64_t tram
             continue;
         }
 
-        // 2. JMP rel8 (0xEB)
         if (insn.id == X86_INS_JMP && instrSize == 2 && bytesData[0] == X64::kJmpRel8) {
             const auto target = origPC + 2 + static_cast<std::int8_t>(bytesData[1]);
             if (const auto delta = static_cast<std::int64_t>(target - (newPC + X64::kJmpRel32Size));
@@ -111,7 +107,6 @@ auto RelocateInstructions(const PrologueInfo& prologue, const std::uint64_t tram
             continue;
         }
 
-        // 3. Jcc rel8 (0x70-0x7F)
         if (instrSize == 2 && bytesData[0] >= X64::kJccRel8Lo && bytesData[0] <= X64::kJccRel8Hi) {
             const auto condCode = static_cast<std::uint8_t>(bytesData[0] & X64::kCondMask);
             const auto target   = origPC + 2 + static_cast<std::int8_t>(bytesData[1]);
@@ -129,7 +124,6 @@ auto RelocateInstructions(const PrologueInfo& prologue, const std::uint64_t tram
             continue;
         }
 
-        // 4. JMP rel32 (0xE9)
         if (insn.id == X86_INS_JMP && instrSize == 5 && bytesData[0] == X64::kJmpRel32) {
             std::int32_t off{};
             std::memcpy(&off, bytesData + 1, 4);
@@ -145,7 +139,6 @@ auto RelocateInstructions(const PrologueInfo& prologue, const std::uint64_t tram
             continue;
         }
 
-        // 5. CALL rel32 (0xE8)
         if (insn.id == X86_INS_CALL && instrSize == 5 && bytesData[0] == X64::kCallRel32) {
             std::int32_t off{};
             std::memcpy(&off, bytesData + 1, 4);
@@ -161,7 +154,6 @@ auto RelocateInstructions(const PrologueInfo& prologue, const std::uint64_t tram
             continue;
         }
 
-        // 6. Jcc rel32 (0x0F 0x80-0x8F)
         if (instrSize == 6 && bytesData[0] == X64::k0F && bytesData[1] >= X64::kJccRel32Lo
             && bytesData[1] <= X64::kJccRel32Hi) {
             const auto   condCode = static_cast<std::uint8_t>(bytesData[1] & X64::kCondMask);
@@ -182,7 +174,6 @@ auto RelocateInstructions(const PrologueInfo& prologue, const std::uint64_t tram
             continue;
         }
 
-        // 7. RIP-relative memory operand
         if (const int dispOff = ripDispOffset; dispOff >= 0) {
             emit.Raw(bytesData, instrSize);
             std::int32_t oldDisp{};
@@ -203,7 +194,6 @@ auto RelocateInstructions(const PrologueInfo& prologue, const std::uint64_t tram
             continue;
         }
 
-        // 8. Default
         emit.Raw(bytesData, instrSize);
         srcOffset += instrSize;
     }
@@ -225,3 +215,4 @@ auto RelocateInstructions(const PrologueInfo& prologue, const std::uint64_t tram
 }
 
 } // namespace Mortis::HookEngine
+

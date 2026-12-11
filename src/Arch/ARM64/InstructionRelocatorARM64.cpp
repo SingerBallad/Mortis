@@ -304,3 +304,4 @@ auto RelocateInstructions(const PrologueInfo& prologue, const std::uint64_t tram
 }
 
 } // namespace Mortis::HookEngine
+

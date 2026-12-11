@@ -1,6 +1,8 @@
 #include "TestHelpers.hpp"
 #include <gtest/gtest.h>
 
+#include <cstdlib>
+#include <cstring>
 #include <utility>
 
 using namespace Mortis;
@@ -229,3 +231,76 @@ TEST(InlineHook, FunctionPointerTypeMismatchDoesNotCompile) {
     //   auto hook = InlineHook::Create(&Add, &TraceFunction);  // mismatched signatures
     SUCCEED();
 }
+
+#ifdef MORTIS_OS_MACOS
+TEST(InlineHook, DarwinSharedCacheFunction) {
+    // Hooking a function inside the macOS dyld shared cache exercises permanent-submap
+    // COW remapping and near-range trampoline allocation near high shared-cache addresses.
+    auto libC = Process::FindModule("libsystem_c.dylib");
+    ASSERT_TRUE(libC.has_value());
+    auto atoiAddr = libC->findExport("atoi");
+    ASSERT_TRUE(atoiAddr.has_value());
+
+    using AtoiFn      = int (*)(const char*);
+    auto atoiFn       = reinterpret_cast<AtoiFn>(*atoiAddr);
+    EXPECT_EQ(IndirectCall(atoiFn, "123"), 123);
+
+    auto hook = InlineHook::Create<int(const char*)>(
+        *atoiAddr,
+        [](auto& original, const char* s) -> int { return original(s) + 1000; }
+    );
+    ASSERT_TRUE(hook) << hook.error();
+    EXPECT_EQ(IndirectCall(atoiFn, "123"), 1123);
+
+    ASSERT_TRUE(hook->disable());
+    EXPECT_EQ(IndirectCall(atoiFn, "123"), 123);
+}
+#endif
+
+#ifdef MORTIS_ARCH_ARM64
+namespace {
+
+// ARM64 function whose prologue starts with PC-relative ADR + CBZ + TBZ instructions,
+// exercising ARM64 instruction relocation into MAP_JIT / W^X trampolines on Apple Silicon.
+__attribute__((noinline)) int Arm64PcRelativePrologueFn(int x) {
+    int out = 0;
+    __asm__ volatile(
+        "adr x9, 1f\n\t"
+        "cbz %w1, 2f\n\t"
+        "tbz %w1, #0, 3f\n\t"
+        "ldr w10, [x9]\n\t"
+        "add %w0, %w1, w10\n\t"
+        "b 4f\n\t"
+        ".align 2\n\t"
+        "1: .long 7\n\t"
+        "2: mov %w0, #100\n\t"
+        "b 4f\n\t"
+        "3: add %w0, %w1, #50\n\t"
+        "4:\n\t"
+        : "=&r"(out)
+        : "r"(x)
+        : "x9", "x10"
+    );
+    return out;
+}
+
+} // namespace
+
+TEST(InlineHook, Arm64PcRelativePrologueRelocation) {
+    EXPECT_EQ(IndirectCall(Arm64PcRelativePrologueFn, 0), 100);
+    EXPECT_EQ(IndirectCall(Arm64PcRelativePrologueFn, 3), 10);
+    EXPECT_EQ(IndirectCall(Arm64PcRelativePrologueFn, 4), 54);
+
+    auto hook = InlineHook::Create(&Arm64PcRelativePrologueFn, [](auto& original, int x) -> int {
+        return original(x) * 10;
+    });
+    ASSERT_TRUE(hook) << hook.error();
+
+    EXPECT_EQ(IndirectCall(Arm64PcRelativePrologueFn, 0), 1000);
+    EXPECT_EQ(IndirectCall(Arm64PcRelativePrologueFn, 3), 100);
+    EXPECT_EQ(IndirectCall(Arm64PcRelativePrologueFn, 4), 540);
+
+    ASSERT_TRUE(hook->disable());
+    EXPECT_EQ(IndirectCall(Arm64PcRelativePrologueFn, 3), 10);
+}
+#endif

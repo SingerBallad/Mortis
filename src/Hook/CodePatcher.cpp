@@ -7,6 +7,9 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <Windows.h>
+#elif defined(MORTIS_OS_MACOS)
+#include <Mortis/Platform/DarwinUtils.hpp>
+#include <libkern/OSCacheControl.h>
 #else
 #include <sys/mman.h>
 #include <unistd.h>
@@ -18,6 +21,9 @@ namespace Mortis::HookEngine {
 void FlushCode(void* address, const std::size_t size) {
 #ifdef MORTIS_OS_WINDOWS
     FlushInstructionCache(GetCurrentProcess(), address, size);
+#elif defined(MORTIS_OS_MACOS)
+    sys_dcache_flush(address, size);
+    sys_icache_invalidate(address, size);
 #else
     // GCC/Clang built-in: __builtin___clear_cache.
     auto* begin = static_cast<char*>(address);
@@ -43,6 +49,12 @@ auto SavePrologue(void* target, const std::size_t size) -> Result<std::vector<st
 auto PatchEntry(void* target, const std::span<const std::uint8_t> jumpBytes) -> Result<void> {
     const auto addr = reinterpret_cast<Address>(target);
 
+#ifdef MORTIS_OS_MACOS
+    if (DarwinDetail::PatchCode(addr, jumpBytes.data(), jumpBytes.size()) != KERN_SUCCESS) {
+        return Result<void>::Err(ErrorCode::ProtectionFailed, "PatchEntry failed");
+    }
+    return Result<void>::Ok();
+#else
     // Change protection to RWX (guard held until function returns).
     const auto guard = ScopedProtect::Create(addr, jumpBytes.size(), MemoryProtection::ReadWriteExec);
     if (!guard) {
@@ -58,6 +70,7 @@ auto PatchEntry(void* target, const std::span<const std::uint8_t> jumpBytes) -> 
     FlushCode(target, jumpBytes.size());
 
     return Result<void>::Ok();
+#endif
 }
 
 // PatchEntryAssumeWritable
@@ -70,6 +83,13 @@ auto PatchEntryAssumeWritable(void* target, const std::span<const std::uint8_t> 
 // UnpatchEntry
 auto UnpatchEntry(void* target, const std::span<const std::uint8_t> savedPrologue) -> Result<void> {
     const auto addr = reinterpret_cast<Address>(target);
+
+#ifdef MORTIS_OS_MACOS
+    if (DarwinDetail::PatchCode(addr, savedPrologue.data(), savedPrologue.size()) != KERN_SUCCESS) {
+        return Result<void>::Err(ErrorCode::ProtectionFailed, "UnpatchEntry failed");
+    }
+    return Result<void>::Ok();
+#else
     const auto guard = ScopedProtect::Create(addr, savedPrologue.size(), MemoryProtection::ReadWriteExec);
     if (!guard) {
         return Result<void>::Err(ErrorCode::ProtectionFailed, "UnpatchEntry: cannot set RWX: " + guard.error());
@@ -82,6 +102,7 @@ auto UnpatchEntry(void* target, const std::span<const std::uint8_t> savedPrologu
     FlushCode(target, savedPrologue.size());
 
     return Result<void>::Ok();
+#endif
 }
 
 // UnpatchEntryAssumeWritable

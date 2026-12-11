@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.23)
 project(Mortis
     VERSION 0.1.0
     DESCRIPTION "Modern C++ cross-platform reverse engineering framework"
@@ -68,9 +68,14 @@ endif()
 FetchContent_Declare(
     libhat
     GIT_REPOSITORY https://github.com/BasedInc/libhat.git
-    GIT_TAG v0.10.0
+        GIT_TAG v0.11.1
 )
+set(LIBHAT_INSTALL_TARGET OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(libhat)
+
+if (TARGET libhat AND NOT MSVC)
+    target_compile_options(libhat PRIVATE -w)
+endif ()
 
 if(MORTIS_BUILD_TESTS)
     FetchContent_Declare(
@@ -82,7 +87,7 @@ if(MORTIS_BUILD_TESTS)
     set(gtest_disable_pthreads ON CACHE BOOL "" FORCE)
     FetchContent_MakeAvailable(googletest)
 
-    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND MSVC)
+    if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         foreach(_gt_target gtest gtest_main gmock gmock_main)
             if(TARGET ${_gt_target})
                 target_compile_options(${_gt_target} PRIVATE -Wno-character-conversion)
@@ -100,21 +105,44 @@ set(MORTIS_SOURCES
     src/Hook/CodePatcher.cpp
 )
 
-if(CMAKE_CXX_COMPILER_ARCHITECTURE_ID)
+set(_mortis_universal_arch FALSE)
+if (APPLE AND CMAKE_OSX_ARCHITECTURES)
+    list(LENGTH CMAKE_OSX_ARCHITECTURES _mortis_osx_arch_count)
+    if (_mortis_osx_arch_count GREATER 1)
+        foreach (_arch IN LISTS CMAKE_OSX_ARCHITECTURES)
+            if (NOT _arch MATCHES "^(x64|X64|AMD64|x86_64|ARM64|arm64|arm64e|aarch64)$")
+                message(FATAL_ERROR "Unsupported architecture in CMAKE_OSX_ARCHITECTURES: ${_arch}")
+            endif ()
+        endforeach ()
+        set(_mortis_universal_arch TRUE)
+        set(_mortis_target_arch "${CMAKE_OSX_ARCHITECTURES}")
+    else ()
+        list(GET CMAKE_OSX_ARCHITECTURES 0 _mortis_target_arch)
+    endif ()
+elseif (CMAKE_CXX_COMPILER_ARCHITECTURE_ID)
     set(_mortis_target_arch "${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}")
 else()
     set(_mortis_target_arch "${CMAKE_SYSTEM_PROCESSOR}")
 endif()
 message(STATUS "Mortis target architecture: ${_mortis_target_arch}")
 
-if(_mortis_target_arch MATCHES "x64|X64|AMD64|x86_64")
+if (_mortis_universal_arch)
+    list(APPEND MORTIS_SOURCES
+            src/Arch/X64/DisassemblerX64.cpp
+            src/Arch/X64/InstructionRelocatorX64.cpp
+            src/Arch/X64/TrampolineWriterX64.cpp
+            src/Arch/ARM64/DisassemblerARM64.cpp
+            src/Arch/ARM64/InstructionRelocatorARM64.cpp
+            src/Arch/ARM64/TrampolineWriterARM64.cpp
+    )
+elseif (_mortis_target_arch MATCHES "x64|X64|AMD64|x86_64")
     set(MORTIS_ARCH "X64")
     list(APPEND MORTIS_SOURCES
         src/Arch/X64/DisassemblerX64.cpp
         src/Arch/X64/InstructionRelocatorX64.cpp
         src/Arch/X64/TrampolineWriterX64.cpp
     )
-elseif(_mortis_target_arch MATCHES "ARM64|aarch64")
+elseif (_mortis_target_arch MATCHES "ARM64|arm64|arm64e|aarch64")
     set(MORTIS_ARCH "ARM64")
     list(APPEND MORTIS_SOURCES
         src/Arch/ARM64/DisassemblerARM64.cpp
@@ -132,6 +160,13 @@ if(WIN32)
         src/Platform/Win32/InjectWin32.cpp
         src/Platform/Win32/ImportHookWin32.cpp
         src/Platform/Win32/ThreadFreezerWin32.cpp
+    )
+elseif (APPLE)
+    set(MORTIS_OS "MACOS")
+    list(APPEND MORTIS_SOURCES
+            src/Platform/Darwin/ProcessDarwin.cpp
+            src/Platform/Darwin/ImportHookDarwin.cpp
+            src/Platform/Darwin/ThreadFreezerDarwin.cpp
     )
 else()
     set(MORTIS_OS "LINUX")
@@ -155,10 +190,14 @@ endif()
 add_library(Mortis STATIC ${MORTIS_SOURCES})
 
 target_compile_definitions(Mortis PUBLIC
-    MORTIS_ARCH_${MORTIS_ARCH}=1
     MORTIS_OS_${MORTIS_OS}=1
     MORTIS_COMPILER_${MORTIS_COMPILER}=1
 )
+if (NOT _mortis_universal_arch)
+    target_compile_definitions(Mortis PUBLIC
+            MORTIS_ARCH_${MORTIS_ARCH}=1
+    )
+endif ()
 
 target_include_directories(Mortis PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -170,7 +209,7 @@ target_link_libraries(Mortis PRIVATE capstone)
 
 if(WIN32)
     target_link_libraries(Mortis PRIVATE Psapi)
-else()
+elseif (NOT APPLE)
     target_link_libraries(Mortis PRIVATE dl)
 endif()
 
@@ -200,9 +239,13 @@ if(MORTIS_BUILD_TESTS)
         tests/TestMemoryScanner.cpp
         tests/TestHookRobustness.cpp
     )
+    if (WIN32 OR APPLE)
+        list(APPEND TEST_SOURCES
+                tests/TestImportHook.cpp
+        )
+    endif ()
     if(WIN32)
         list(APPEND TEST_SOURCES
-            tests/TestImportHook.cpp
             tests/TestInject.cpp
         )
     endif()
@@ -226,7 +269,7 @@ if(MORTIS_BUILD_TESTS)
         add_dependencies(MortisTests MortisInjectionTarget MortisInjectionDll)
     endif()
     include(GoogleTest)
-    gtest_discover_tests(MortisTests)
+    gtest_discover_tests(MortisTests DISCOVERY_MODE PRE_TEST)
 endif()
 
 include(GNUInstallDirs)

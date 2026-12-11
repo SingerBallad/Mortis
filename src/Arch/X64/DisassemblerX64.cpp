@@ -1,5 +1,3 @@
-/// @brief x64-specific Disassembler methods.
-
 #include <Mortis/Arch/X64.hpp>
 #include <Mortis/Hook/Disassembler.hpp>
 

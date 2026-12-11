@@ -75,12 +75,8 @@ static void RewireChain(HookEngine::HookEntry& entry) {
     auto       addrSlot    = codeInBytes.subspan<kCodeInAddrOffset, sizeof(std::uint64_t)>();
     const auto firstDetour = reinterpret_cast<std::uint64_t>(chain[0].detourRawFn);
 
-    // Atomic 8-byte store to prevent torn reads in the code-in slot.
-#if defined(MORTIS_ARCH_X64) && (defined(MORTIS_COMPILER_GCC) || defined(MORTIS_COMPILER_CLANG))
-    __asm__ volatile("movq %1, (%0)" ::"r"(addrSlot.data()), "r"(firstDetour) : "memory");
-#else
-    std::memcpy(addrSlot.data(), &firstDetour, sizeof(firstDetour));
-#endif
+    // Atomic 8-byte store to prevent torn reads in the code-in slot (and toggle MAP_JIT APRR on Apple Silicon).
+    TrampolineAllocator::Instance().writeMemory(addrSlot.data(), &firstDetour, sizeof(firstDetour));
     FlushCode(codeInBase, kCodeInTotalSize);
 }
 
@@ -162,21 +158,29 @@ static auto SkipJumpStubsSafe(void* code) -> void* {
             }
         }
 
-        // ADRP Xn, page; ADD Xn, Xn, #off; BR Xn — ILT thunk (12 bytes)
+        // ADRP Xn, page; ADD/LDR Xn, Xn, #off; BR Xn — ILT / Mach-O __stubs / ELF PLT thunk (12 bytes)
         if ((w0 & 0x9F000000) == 0x90000000) {
             std::array<std::uint32_t, 3> w{};
             std::memcpy(w.data(), pb, 12);
-            if (const auto rd = w[0] & 0x1Fu; (w[1] & 0xFFC003E0) == (0x91000000 | (rd << 5)) && (w[1] & 0x1Fu) == rd
-                                              && w[2] == (0xD61F0000u | (rd << 5))) {
+            const auto rd       = w[0] & 0x1Fu;
+            const bool isBr     = w[2] == (0xD61F0000u | (rd << 5)) && (w[1] & 0x1Fu) == rd;
+            const bool isAdd    = isBr && (w[1] & 0xFFC003E0u) == (0x91000000u | (rd << 5));
+            const bool isLdrGot = isBr && (w[1] & 0xFFC003E0u) == (0xF9400000u | (rd << 5));
+            if (isAdd || isLdrGot) {
                 const auto pc    = reinterpret_cast<std::uint64_t>(pb);
                 const auto immlo = (w[0] >> 29) & 0x3u;
                 const auto immhi = (w[0] >> 5) & 0x7FFFFu;
                 auto       imm21 = static_cast<std::int64_t>((immhi << 2) | immlo);
                 if (imm21 & (1LL << 20)) imm21 |= ~((1LL << 21) - 1);
-                const auto adrpTarget  = (pc & ~0xFFFULL) + static_cast<std::uint64_t>(imm21 << 12);
-                const auto imm12       = (w[1] >> 10) & 0xFFFu;
-                const auto finalTarget = adrpTarget + imm12;
-                pb                     = reinterpret_cast<std::uint8_t*>(finalTarget);
+                const auto adrpTarget = (pc & ~0xFFFULL) + static_cast<std::uint64_t>(imm21 << 12);
+                const auto imm12      = (w[1] >> 10) & 0xFFFu;
+                if (isAdd) {
+                    pb = reinterpret_cast<std::uint8_t*>(adrpTarget + imm12);
+                    continue;
+                }
+                const auto slotAddr = adrpTarget + static_cast<std::uint64_t>(imm12) * 8;
+                if (!Process::IsReadable(static_cast<Address>(slotAddr), sizeof(void*))) break;
+                pb = static_cast<std::uint8_t*>(*reinterpret_cast<void**>(slotAddr));
                 continue;
             }
         }

@@ -1,4 +1,8 @@
+#include <Mortis/Config.hpp>
+#ifdef MORTIS_ARCH_X64
+
 #include <Mortis/Arch/X64.hpp>
+#include <Mortis/Hook/TrampolineAllocator.hpp>
 #include <Mortis/Hook/TrampolineWriter.hpp>
 
 #include <algorithm>
@@ -33,27 +37,27 @@ auto WriteTrampoline(
         return Result<TrampolineLayout>::Err(ErrorCode::HookInstallFailed, "Trampoline slot too small for x64 layout");
     }
 
-    // fill entire slot
-    std::memset(slot.data(), X64::kInt3, slot.size());
+    std::vector<std::uint8_t> buf(slot.size(), X64::kInt3);
 
     TrampolineLayout layout;
     std::size_t      cursor = 0;
 
     // 1. JMP [RIP+0] → detour
     layout.codeInOffset = cursor;
-    WriteAbsJump64(std::span<std::uint8_t, X64::kAbsJmpSize>(slot.data() + cursor, X64::kAbsJmpSize), detourAddr);
+    WriteAbsJump64(std::span<std::uint8_t, X64::kAbsJmpSize>(buf.data() + cursor, X64::kAbsJmpSize), detourAddr);
     cursor += X64::kAbsJmpSize;
 
     // 2. Relocated prologue
     layout.entryOffset = cursor;
-    std::memcpy(slot.data() + cursor, relocated.data(), relocated.size());
+    std::memcpy(buf.data() + cursor, relocated.data(), relocated.size());
     cursor += relocated.size();
 
     // 3. JMP [RIP+0] → originalCode
-    WriteAbsJump64(std::span<std::uint8_t, X64::kAbsJmpSize>(slot.data() + cursor, X64::kAbsJmpSize), jumpBackTo);
+    WriteAbsJump64(std::span<std::uint8_t, X64::kAbsJmpSize>(buf.data() + cursor, X64::kAbsJmpSize), jumpBackTo);
     cursor += X64::kAbsJmpSize;
 
     layout.totalUsed = cursor;
+    TrampolineAllocator::Instance().writeMemory(slot.data(), buf.data(), buf.size());
     return Result<TrampolineLayout>::Ok(layout);
 }
 
@@ -88,3 +92,5 @@ auto BuildEntryJump(const std::uint64_t target, const std::uint64_t dest, const 
 }
 
 } // namespace Mortis::HookEngine
+
+#endif // MORTIS_ARCH_X64

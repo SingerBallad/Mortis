@@ -5,7 +5,13 @@
 #pragma optimize("", off)
 #endif
 
-MORTIS_NOINLINE int Add(int a, int b) {
+#if defined(MORTIS_OS_MACOS) && defined(MORTIS_ARCH_ARM64)
+#define MORTIS_TEST_PAGE_ALIGN __attribute__((aligned(16384)))
+#else
+#define MORTIS_TEST_PAGE_ALIGN
+#endif
+
+MORTIS_TEST_PAGE_ALIGN MORTIS_NOINLINE int Add(int a, int b) {
     volatile int x      = a;
     volatile int y      = b;
     volatile int result = x + y;
@@ -39,6 +45,10 @@ MORTIS_NOINLINE int Calculator::Compute(int x, int y) {
     volatile int result = a * 2 + b;
     return result;
 }
+
+#if defined(MORTIS_OS_MACOS) && defined(MORTIS_ARCH_ARM64)
+__attribute__((aligned(16384), used)) static void MortisTestHelpersPageBoundaryPad() { asm volatile("nop"); }
+#endif
 
 #ifdef MORTIS_COMPILER_MSVC
 #pragma optimize("", on)

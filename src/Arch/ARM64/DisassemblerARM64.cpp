@@ -55,21 +55,28 @@ auto Disassembler::SkipJumpStubs(void* code) -> void* {
             }
         }
 
-        // ADRP Xn, page; ADD Xn, Xn, #off; BR Xn — ILT thunk (12 bytes)
+        // ADRP Xn, page; ADD/LDR Xn, Xn, #off; BR Xn — ILT / Mach-O __stubs / ELF PLT thunk (12 bytes)
         if ((w0 & 0x9F000000) == 0x90000000) {
             std::array<std::uint32_t, 3> w{};
             std::memcpy(w.data(), pb, 12);
-            if (const auto rd = w[0] & 0x1Fu; (w[1] & 0xFFC003E0) == (0x91000000 | rd << 5) && (w[1] & 0x1Fu) == rd
-                                              && w[2] == (0xD61F0000u | rd << 5)) {
+            const auto rd       = w[0] & 0x1Fu;
+            const bool isBr     = w[2] == (0xD61F0000u | (rd << 5)) && (w[1] & 0x1Fu) == rd;
+            const bool isAdd    = isBr && (w[1] & 0xFFC003E0u) == (0x91000000u | (rd << 5));
+            const bool isLdrGot = isBr && (w[1] & 0xFFC003E0u) == (0xF9400000u | (rd << 5));
+            if (isAdd || isLdrGot) {
                 auto       pc    = reinterpret_cast<std::uint64_t>(pb);
-                const auto immlo = w[0] >> 29 & 0x3u;
-                const auto immhi = w[0] >> 5 & 0x7FFFFu;
-                auto       imm21 = static_cast<std::int64_t>(immhi << 2 | immlo);
-                if (imm21 & 1LL << 20) imm21 |= ~((1LL << 21) - 1);
-                const auto adrpTarget  = (pc & ~0xFFFULL) + static_cast<std::uint64_t>(imm21 << 12);
-                const auto imm12       = w[1] >> 10 & 0xFFFu;
-                const auto finalTarget = adrpTarget + imm12;
-                pb                     = reinterpret_cast<std::uint8_t*>(finalTarget);
+                const auto immlo = (w[0] >> 29) & 0x3u;
+                const auto immhi = (w[0] >> 5) & 0x7FFFFu;
+                auto       imm21 = static_cast<std::int64_t>((immhi << 2) | immlo);
+                if (imm21 & (1LL << 20)) imm21 |= ~((1LL << 21) - 1);
+                const auto adrpTarget = (pc & ~0xFFFULL) + static_cast<std::uint64_t>(imm21 << 12);
+                const auto imm12      = (w[1] >> 10) & 0xFFFu;
+                if (isAdd) {
+                    pb = reinterpret_cast<std::uint8_t*>(adrpTarget + imm12);
+                } else {
+                    const auto slotAddr = adrpTarget + static_cast<std::uint64_t>(imm12) * 8;
+                    pb                  = static_cast<std::uint8_t*>(*reinterpret_cast<void**>(slotAddr));
+                }
                 continue;
             }
         }

@@ -36,6 +36,18 @@ jobs:
             cmake-preset: default
             cmake-args: ""
 
+          - os: macos-15-intel
+            arch: x64
+            name: macOS x64
+            cmake-preset: default
+            cmake-args: "-DCMAKE_OSX_ARCHITECTURES=x86_64"
+
+          - os: macos-latest
+            arch: arm64
+            name: macOS ARM64
+            cmake-preset: default
+            cmake-args: "-DCMAKE_OSX_ARCHITECTURES=arm64"
+
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
 

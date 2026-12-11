@@ -18,9 +18,15 @@ TEST(Config, PlatformConstants) {
 #ifdef MORTIS_OS_WINDOWS
     EXPECT_TRUE(kIsWindows);
     EXPECT_FALSE(kIsLinux);
+    EXPECT_FALSE(kIsMacOS);
 #elif defined(MORTIS_OS_LINUX)
     EXPECT_FALSE(kIsWindows);
     EXPECT_TRUE(kIsLinux);
+    EXPECT_FALSE(kIsMacOS);
+#elif defined(MORTIS_OS_MACOS)
+    EXPECT_FALSE(kIsWindows);
+    EXPECT_FALSE(kIsLinux);
+    EXPECT_TRUE(kIsMacOS);
 #endif
 }
 
@@ -54,7 +60,7 @@ TEST(Config, AddressOf) {
 
 TEST(Config, PlatformAndArchMutuallyExclusive) {
     // Exactly one platform and one arch must be true.
-    EXPECT_EQ(static_cast<int>(kIsWindows) + static_cast<int>(kIsLinux), 1);
+    EXPECT_EQ(static_cast<int>(kIsWindows) + static_cast<int>(kIsLinux) + static_cast<int>(kIsMacOS), 1);
     EXPECT_EQ(static_cast<int>(kIsX64) + static_cast<int>(kIsArm64), 1);
 }
 

@@ -1,6 +1,8 @@
 #include "TestHelpers.hpp"
+#include <Mortis/MemoryScanner.hpp>
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstdint>
 
 using namespace Mortis;
@@ -136,6 +138,16 @@ TEST(Module, FindTextSection) {
     auto [secBase, secSize] = *textSection;
     EXPECT_NE(secBase, 0u);
     EXPECT_GT(secSize, 0u);
+
+    if constexpr (kIsMacOS) {
+        auto machoShort = mainModule->findSection("__text");
+        auto machoQual  = mainModule->findSection("__TEXT,__text");
+        ASSERT_TRUE(machoShort.has_value());
+        ASSERT_TRUE(machoQual.has_value());
+        EXPECT_EQ(machoShort->first, secBase);
+        EXPECT_EQ(machoQual->first, secBase);
+        EXPECT_EQ(machoQual->second, secSize);
+    }
 }
 
 TEST(Module, FindSectionNonexistent) {
@@ -156,6 +168,13 @@ TEST(Module, FindExport) {
         auto addr = kernel32->findExport("GetCurrentProcessId");
         ASSERT_TRUE(addr.has_value());
         EXPECT_NE(*addr, 0u);
+    } else if constexpr (kIsMacOS) {
+        auto libSystem = process.FindModule("libSystem.B.dylib");
+        ASSERT_TRUE(libSystem.has_value());
+
+        auto addr = libSystem->findExport("malloc");
+        ASSERT_TRUE(addr.has_value());
+        EXPECT_NE(*addr, 0u);
     } else {
         auto libc = process.FindModule("libc");
         ASSERT_TRUE(libc.has_value());
@@ -173,6 +192,11 @@ TEST(Module, FindExportNonexistent) {
         ASSERT_TRUE(kernel32.has_value());
         auto addr = kernel32->findExport("ThisFunctionDoesNotExist_12345");
         EXPECT_FALSE(addr.has_value());
+    } else if constexpr (kIsMacOS) {
+        auto libSystem = process.FindModule("libSystem.B.dylib");
+        ASSERT_TRUE(libSystem.has_value());
+        auto addr = libSystem->findExport("ThisFunctionDoesNotExist_12345");
+        EXPECT_FALSE(addr.has_value());
     } else {
         auto libc = process.FindModule("libc");
         ASSERT_TRUE(libc.has_value());
@@ -189,6 +213,12 @@ TEST(Module, EnumerateExports) {
         auto exports = kernel32->enumerateExports();
         EXPECT_GT(exports.size(), 0u);
         EXPECT_NE(exports.find("GetCurrentProcessId"), exports.end());
+    } else if constexpr (kIsMacOS) {
+        auto libSystem = process.FindModule("libSystem.B.dylib");
+        ASSERT_TRUE(libSystem.has_value());
+        auto exports = libSystem->enumerateExports();
+        EXPECT_GT(exports.size(), 0u);
+        EXPECT_NE(exports.find("malloc"), exports.end());
     } else {
         auto libc = process.FindModule("libc");
         ASSERT_TRUE(libc.has_value());
@@ -197,3 +227,28 @@ TEST(Module, EnumerateExports) {
         EXPECT_NE(exports.find("malloc"), exports.end());
     }
 }
+
+#ifdef MORTIS_OS_MACOS
+TEST(Process, DarwinSharedCacheModuleOwnerAndScan) {
+    auto libSystem = Process::FindModule("libSystem");
+    ASSERT_TRUE(libSystem.has_value());
+
+    auto getpidAddr = libSystem->findExport("getpid");
+    ASSERT_TRUE(getpidAddr.has_value());
+
+    auto owner = Pointer(*getpidAddr).ownerModule();
+    ASSERT_TRUE(owner.has_value());
+    EXPECT_NE(owner->name().find("libsystem_kernel"), std::string::npos) << "owner was: " << owner->name();
+
+    std::array<std::uint8_t, 8> head{};
+    ASSERT_TRUE(Process::ReadMemory(head.data(), *getpidAddr, head.size()));
+    Signature sig({
+        SignatureElement::Byte(static_cast<std::byte>(head[0])),
+        SignatureElement::Byte(static_cast<std::byte>(head[1])),
+        SignatureElement::Byte(static_cast<std::byte>(head[2])),
+        SignatureElement::Byte(static_cast<std::byte>(head[3])),
+    });
+    auto found = MemoryScanner::FindFirst(*owner, SignatureView{sig});
+    EXPECT_TRUE(found.hasResult());
+}
+#endif

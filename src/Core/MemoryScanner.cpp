@@ -3,6 +3,8 @@
 
 #ifdef MORTIS_OS_LINUX
 #include <Mortis/Platform/LinuxUtils.hpp>
+#elif defined(MORTIS_OS_MACOS)
+#include <Mortis/Platform/DarwinUtils.hpp>
 #endif
 
 #include <libhat/process.hpp>
@@ -16,33 +18,22 @@
 #include <string_view>
 #include <vector>
 
-#ifdef MORTIS_OS_LINUX
-#include <bit>
-#include <cstring>
-#include <elf.h>
-#include <fcntl.h>
-#include <link.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
-
 namespace Mortis {
 
 namespace {
 
 /// Convert Mortis ScanAlignment to libhat.
-auto ToHatAlignment(ScanAlignment a) noexcept -> hat::scan_alignment {
+auto ToHatAlignment(const ScanAlignment a) noexcept -> hat::scan_alignment {
     return static_cast<hat::scan_alignment>(static_cast<std::uint8_t>(a));
 }
 
 /// Convert Mortis ScanHint to libhat.
-auto ToHatHint(ScanHint h) noexcept -> hat::scan_hint {
+auto ToHatHint(const ScanHint h) noexcept -> hat::scan_hint {
     return static_cast<hat::scan_hint>(static_cast<std::uint64_t>(h));
 }
 
 /// Convert SignatureView to a libhat signature.
-auto ToHatSignature(SignatureView sig) -> hat::signature {
+auto ToHatSignature(const SignatureView sig) -> hat::signature {
     hat::signature result;
     result.reserve(sig.size());
     for (const auto& [value, mask] : sig) {
@@ -55,22 +46,32 @@ auto ToHatSignature(SignatureView sig) -> hat::signature {
 auto FromHatSignature(const hat::signature& hatSig) -> Signature {
     std::vector<SignatureElement> elements;
     elements.reserve(hatSig.size());
-    for (auto& e : hatSig) {
+    for (const auto& e : hatSig) {
         elements.push_back({e.value(), e.mask()});
     }
     return Signature(std::move(elements));
 }
 
-/// Resolve a libhat module by name.
+/// Resolve a libhat module by name (with substring fallback on macOS/Linux via Process::FindModule).
 auto ResolveModule(const std::string_view moduleName) -> std::optional<hat::process::module> {
     if (moduleName.empty()) {
         return hat::process::get_process_module();
     }
-    return hat::process::get_module(moduleName);
+    if (auto mod = hat::process::get_module(moduleName)) {
+        return mod;
+    }
+    if (const auto mortisMod = Process::FindModule(moduleName)) {
+        if (auto byPath = hat::process::get_module(mortisMod->name())) {
+            return byPath;
+        }
+        return hat::process::module_at(reinterpret_cast<const void*>(mortisMod->base()));
+    }
+    return std::nullopt;
 }
 
-auto FindFirstInRange(std::span<const std::byte> data, const hat::signature& hatSig, const ScanOptions opts)
+auto FindFirstInRange(const std::span<const std::byte> data, const hat::signature& hatSig, const ScanOptions opts)
     -> ScanResult {
+    if (data.empty()) return {};
     const auto result =
         hat::find_pattern(data.begin(), data.end(), hatSig, ToHatAlignment(opts.alignment), ToHatHint(opts.hints));
     if (!result.has_result()) return {};
@@ -83,6 +84,7 @@ void AppendAllInRange(
     const hat::signature&            hatSig,
     const ScanOptions                opts
 ) {
+    if (data.empty()) return;
     const auto hatResults =
         hat::find_all_pattern(data.begin(), data.end(), hatSig, ToHatAlignment(opts.alignment), ToHatHint(opts.hints));
     out.reserve(out.size() + hatResults.size());
@@ -98,13 +100,38 @@ auto FindAllInRange(const std::span<const std::byte> data, const hat::signature&
     return results;
 }
 
+auto ResolveSectionData(const hat::process::module& mod, const std::string_view sectionName)
+    -> std::span<const std::byte> {
+    if (const auto data = mod.get_section_data(sectionName); !data.empty()) {
+        return data;
+    }
+#ifdef MORTIS_OS_MACOS
+    if (sectionName == ".text") return mod.get_section_data("__TEXT,__text");
+    if (sectionName == ".data") return mod.get_section_data("__DATA,__data");
+    if (sectionName == ".bss") {
+        if (const auto d = mod.get_section_data("__DATA,__bss"); !d.empty()) return d;
+        return mod.get_section_data("__DATA,__common");
+    }
+    if (sectionName == ".rodata" || sectionName == ".rdata") {
+        if (const auto d = mod.get_section_data("__TEXT,__const"); !d.empty()) return d;
+        return mod.get_section_data("__DATA_CONST,__const");
+    }
+    if (sectionName == ".cstring") return mod.get_section_data("__TEXT,__cstring");
+    if (sectionName == ".got") {
+        if (const auto d = mod.get_section_data("__DATA_CONST,__got"); !d.empty()) return d;
+        return mod.get_section_data("__DATA,__got");
+    }
+#endif
+    return {};
+}
+
 } // anonymous namespace
 
 auto Signature::toString() const -> std::string {
     constexpr std::string_view hex{"0123456789ABCDEF"};
     std::string                result;
     result.reserve(elements_.size() * 3);
-    for (auto& e : elements_) {
+    for (const auto& e : elements_) {
         if (e.isWildcard()) {
             result += "? ";
         } else if (e.isConcrete()) {
@@ -131,7 +158,6 @@ auto MemoryScanner::ParseSignature(const std::string_view pattern) -> std::optio
     if (!result.has_value()) return std::nullopt;
     return FromHatSignature(result.value());
 }
-
 
 auto MemoryScanner::FindFirst(const std::string_view moduleName, const std::string_view pattern, const ScanOptions opts)
     -> ScanResult {
@@ -168,7 +194,8 @@ auto MemoryScanner::FindFirst(const std::string_view moduleName, const Signature
 
     const auto hatSig = ToHatSignature(signature);
     ScanResult found;
-    mod->for_each_segment([&](const std::span<std::byte> data, hat::protection) -> bool {
+    mod->for_each_segment([&](const std::span<std::byte> data, const hat::protection prot) -> bool {
+        if (!static_cast<bool>(prot & hat::protection::Read) || data.empty()) return true;
         found = FindFirstInRange(data, hatSig, opts);
         if (found.hasResult()) {
             return false;
@@ -188,6 +215,12 @@ auto MemoryScanner::FindFirst(const Module& module, const SignatureView signatur
         if (auto result = FindFirstInRange(data, hatSig, opts); result.hasResult()) return result;
     }
     return {};
+#elif defined(MORTIS_OS_MACOS)
+    for (const auto ranges = DarwinDetail::GetModuleReadableRanges(module); const auto& [start, size] : ranges) {
+        const auto data = std::span{reinterpret_cast<const std::byte*>(start), size};
+        if (auto result = FindFirstInRange(data, hatSig, opts); result.hasResult()) return result;
+    }
+    return {};
 #else
     const auto data = std::span{reinterpret_cast<const std::byte*>(module.base()), module.size()};
     return FindFirstInRange(data, hatSig, opts);
@@ -201,7 +234,8 @@ auto MemoryScanner::FindAll(const std::string_view moduleName, const SignatureVi
 
     const auto              hatSig = ToHatSignature(signature);
     std::vector<ScanResult> results;
-    mod->for_each_segment([&](std::span<std::byte> data, hat::protection) -> bool {
+    mod->for_each_segment([&](const std::span<std::byte> data, const hat::protection prot) -> bool {
+        if (!static_cast<bool>(prot & hat::protection::Read) || data.empty()) return true;
         AppendAllInRange(results, data, hatSig, opts);
         return true;
     });
@@ -219,81 +253,18 @@ auto MemoryScanner::FindAll(const Module& module, const SignatureView signature,
         AppendAllInRange(results, data, hatSig, opts);
     }
     return results;
+#elif defined(MORTIS_OS_MACOS)
+    std::vector<ScanResult> results;
+    for (const auto ranges = DarwinDetail::GetModuleReadableRanges(module); const auto& [start, size] : ranges) {
+        const auto data = std::span{reinterpret_cast<const std::byte*>(start), size};
+        AppendAllInRange(results, data, hatSig, opts);
+    }
+    return results;
 #else
     const auto data = std::span{reinterpret_cast<const std::byte*>(module.base()), module.size()};
     return FindAllInRange(data, hatSig, opts);
 #endif
 }
-
-#ifdef MORTIS_OS_LINUX
-namespace {
-
-/// Locate a section's runtime data by reading ELF section headers from disk.
-auto GetElfSectionData(const hat::process::module& mod, const std::string_view sectionName) -> std::span<std::byte> {
-
-    std::string filePath;
-    const auto  baseAddr = mod.address();
-
-    if (baseAddr == hat::process::get_process_module().address()) {
-        filePath = "/proc/self/exe";
-    } else {
-        auto ctx = std::pair{baseAddr, &filePath};
-        dl_iterate_phdr(
-            [](dl_phdr_info* info, size_t, void* data) -> int {
-                if (const auto* c = static_cast<std::pair<uintptr_t, std::string*>*>(data);
-                    std::bit_cast<uintptr_t>(info->dlpi_addr) == c->first) {
-                    *c->second = info->dlpi_name;
-                    return 1;
-                }
-                return 0;
-            },
-            &ctx
-        );
-    }
-    if (filePath.empty()) return {};
-
-    const int fd = open(filePath.c_str(), O_RDONLY);
-    if (fd < 0) return {};
-
-    struct stat st{};
-    if (fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(Elf64_Ehdr))) {
-        close(fd);
-        return {};
-    }
-
-    auto* mapped = static_cast<const char*>(mmap(nullptr, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0));
-    close(fd);
-    if (mapped == MAP_FAILED) return {};
-
-    const auto* ehdr = reinterpret_cast<const Elf64_Ehdr*>(mapped);
-    if (ehdr->e_shoff == 0 || ehdr->e_shnum == 0 || ehdr->e_shstrndx == SHN_UNDEF) {
-        munmap(const_cast<char*>(mapped), st.st_size);
-        return {};
-    }
-
-    const auto* shdr = reinterpret_cast<const Elf64_Shdr*>(mapped + ehdr->e_shoff);
-
-    if (shdr[ehdr->e_shstrndx].sh_offset >= static_cast<size_t>(st.st_size)) {
-        munmap(const_cast<char*>(mapped), st.st_size);
-        return {};
-    }
-    const char* strtab = mapped + shdr[ehdr->e_shstrndx].sh_offset;
-
-    std::span<std::byte> result;
-    for (Elf64_Half i = 0; i < ehdr->e_shnum; ++i) {
-        if (const char* name = strtab + shdr[i].sh_name;
-            sectionName == name && shdr[i].sh_addr != 0 && shdr[i].sh_size != 0) {
-            result = {reinterpret_cast<std::byte*>(baseAddr + shdr[i].sh_addr), shdr[i].sh_size};
-            break;
-        }
-    }
-
-    munmap(const_cast<char*>(mapped), st.st_size);
-    return result;
-}
-
-} // anonymous namespace
-#endif
 
 auto MemoryScanner::FindInSection(
     const std::string_view moduleName,
@@ -305,11 +276,7 @@ auto MemoryScanner::FindInSection(
     const auto mod    = ResolveModule(moduleName);
     if (!mod) return {};
 
-#ifdef MORTIS_OS_WINDOWS
-    auto data = mod->get_section_data(sectionName);
-#else
-    const auto data = GetElfSectionData(*mod, sectionName);
-#endif
+    const auto data = ResolveSectionData(*mod, sectionName);
     if (data.empty()) return {};
     return FindFirstInRange(data, hatSig, opts);
 }
@@ -320,10 +287,10 @@ auto MemoryScanner::FindInSection(
     const SignatureView    signature,
     const ScanOptions      opts
 ) -> ScanResult {
-    auto sectionInfo = module.findSection(sectionName);
+    const auto sectionInfo = module.findSection(sectionName);
     if (!sectionInfo) return {};
-    auto [base, size] = *sectionInfo;
-    const auto data   = std::span{reinterpret_cast<const std::byte*>(base), size};
+    const auto [base, size] = *sectionInfo;
+    const auto data         = std::span{reinterpret_cast<const std::byte*>(base), size};
     return ScanBuffer(data, signature, opts);
 }
 
@@ -337,11 +304,7 @@ auto MemoryScanner::FindAllInSection(
     const auto mod    = ResolveModule(moduleName);
     if (!mod) return {};
 
-#ifdef MORTIS_OS_WINDOWS
-    auto data = mod->get_section_data(sectionName);
-#else
-    const auto data = GetElfSectionData(*mod, sectionName);
-#endif
+    const auto data = ResolveSectionData(*mod, sectionName);
     if (data.empty()) return {};
     return FindAllInRange(data, hatSig, opts);
 }
@@ -352,16 +315,18 @@ auto MemoryScanner::FindAllInSection(
     const SignatureView    signature,
     const ScanOptions      opts
 ) -> std::vector<ScanResult> {
-    auto sectionInfo = module.findSection(sectionName);
+    const auto sectionInfo = module.findSection(sectionName);
     if (!sectionInfo) return {};
-    auto [base, size] = *sectionInfo;
-    const auto data   = std::span{reinterpret_cast<const std::byte*>(base), size};
+    const auto [base, size] = *sectionInfo;
+    const auto data         = std::span{reinterpret_cast<const std::byte*>(base), size};
     return ScanBufferAll(data, signature, opts);
 }
 
-
-auto MemoryScanner::ScanBuffer(std::span<const std::byte> buffer, SignatureView signature, ScanOptions opts)
-    -> ScanResult {
+auto MemoryScanner::ScanBuffer(
+    const std::span<const std::byte> buffer,
+    const SignatureView              signature,
+    const ScanOptions                opts
+) -> ScanResult {
     const auto hatSig = ToHatSignature(signature);
     return FindFirstInRange(buffer, hatSig, opts);
 }

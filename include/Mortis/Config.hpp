@@ -4,11 +4,17 @@
 #include <type_traits>
 
 #if !defined(MORTIS_ARCH_X64) && !defined(MORTIS_ARCH_ARM64)
+#if defined(_M_X64) || defined(__x86_64__) || defined(__amd64__)
+#define MORTIS_ARCH_X64 1
+#elif defined(_M_ARM64) || defined(__aarch64__) || defined(__arm64__)
+#define MORTIS_ARCH_ARM64 1
+#else
 #error "MORTIS_ARCH_X64 or MORTIS_ARCH_ARM64 must be defined (set by CMake)."
 #endif
+#endif
 
-#if !defined(MORTIS_OS_WINDOWS) && !defined(MORTIS_OS_LINUX)
-#error "MORTIS_OS_WINDOWS or MORTIS_OS_LINUX must be defined (set by CMake)."
+#if !defined(MORTIS_OS_WINDOWS) && !defined(MORTIS_OS_LINUX) && !defined(MORTIS_OS_MACOS)
+#error "MORTIS_OS_WINDOWS, MORTIS_OS_LINUX, or MORTIS_OS_MACOS must be defined (set by CMake)."
 #endif
 
 #ifdef MORTIS_COMPILER_MSVC
@@ -28,9 +34,15 @@ namespace Mortis {
 #ifdef MORTIS_OS_WINDOWS
 inline constexpr bool kIsWindows = true;
 inline constexpr bool kIsLinux   = false;
-#else
+inline constexpr bool kIsMacOS   = false;
+#elif defined(MORTIS_OS_LINUX)
 inline constexpr bool kIsWindows = false;
 inline constexpr bool kIsLinux   = true;
+inline constexpr bool kIsMacOS   = false;
+#elif defined(MORTIS_OS_MACOS)
+inline constexpr bool kIsWindows = false;
+inline constexpr bool kIsLinux   = false;
+inline constexpr bool kIsMacOS   = true;
 #endif
 
 #ifdef MORTIS_ARCH_X64

@@ -12,7 +12,12 @@ using namespace Mortis;
 
 // Known byte sequence kept in the test binary for deterministic scans.
 // volatile prevents the optimizer from folding, deduplicating, or
-// eliminating this array in Release builds.
+// eliminating this array in Release builds; no_sanitize("address") prevents
+// ASan from placing a poisoned global redzone immediately after the needle
+// where FindAll's post-match realignment scan sweeps the next 24 bytes.
+#if defined(MORTIS_COMPILER_CLANG) || defined(MORTIS_COMPILER_GCC)
+__attribute__((no_sanitize("address")))
+#endif
 static volatile const std::uint8_t kScanNeedle[] = {0x13, 0x37, 0xC0, 0xDE, 0x42, 0x99, 0xAA, 0x55};
 
 // SignatureElement
